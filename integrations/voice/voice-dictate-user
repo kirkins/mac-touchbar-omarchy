@@ -8,6 +8,8 @@ import socket
 import struct
 import sys
 
+ACTIONS = ("start", "stop", "cancel", "retry", "insert", "copy", "discard", "status", "show")
+
 
 def desktop_uid():
     """The desktop user whose session helper to call: TINY_DFR_DESKTOP_UID if
@@ -29,7 +31,7 @@ def desktop_uid():
 
 def request(action, uid=None, address=None):
     uid = desktop_uid() if uid is None else uid
-    if action not in ("start", "stop", "cancel"):
+    if action not in ACTIONS:
         raise ValueError("Invalid action")
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
         connection.settimeout(120)
@@ -40,22 +42,30 @@ def request(action, uid=None, address=None):
         connection.sendall(action.encode("ascii"))
         connection.shutdown(socket.SHUT_WR)
         response = bytearray()
-        while len(response) < 4096:
-            chunk = connection.recv(4096 - len(response))
+        limit = 8 * 1024 * 1024
+        while len(response) <= limit:
+            chunk = connection.recv(min(65536, limit + 1 - len(response)))
             if not chunk:
                 break
             response.extend(chunk)
+        if len(response) > limit:
+            raise ValueError("Voice receiver response is too large")
         result = json.loads(response)
         if not isinstance(result, dict) or result.get("ok") is not True:
             raise ValueError(result.get("error", "Voice receiver rejected request") if isinstance(result, dict) else "Invalid receiver response")
+        return result
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("start", "stop", "cancel"))
+    parser.add_argument("action", choices=ACTIONS)
     args = parser.parse_args()
     try:
-        request(args.action)
+        result = request(args.action)
+        if args.action == "status":
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+        elif args.action == "show":
+            print(result.get("transcript", ""))
     except (OSError, ValueError) as error:
         print(f"Voice handoff failed: {error}", file=sys.stderr)
         return 1

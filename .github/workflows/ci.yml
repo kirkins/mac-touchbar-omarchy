@@ -99,7 +99,7 @@ jobs:
       # integration's suite from its own directory, as the helpers expect.
       - name: Desktop helper tests
         run: |
-          for helper in audio brightness capture now-playing viz voice; do
+          for helper in audio brightness capture now-playing viz voice vpn; do
             echo "::group::$helper"
             su builder -c "export HOME=/home/builder PATH=/usr/bin:/bin; cd '$GITHUB_WORKSPACE/integrations/$helper' && python3 -m unittest discover -p 'test_*.py'"
             echo "::endgroup::"

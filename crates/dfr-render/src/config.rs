@@ -753,7 +753,26 @@ Keys = [
             // Voice coverage deliberately selects the opt-in profile, never executes commands.
             // Mic stays reachable while the brightness overlay is still open.
             tap(&mut deck, "Mic", &mut commands);
-            assert_eq!(deck.active, deck.names["recording"]);
+            assert_eq!(deck.active, deck.home); // submission does not claim capture
+            let confirmed = |state, audio, text| {
+                Some(crate::voice::Snapshot {
+                    state,
+                    audio,
+                    text,
+                    reason: Default::default(),
+                })
+            };
+            deck.voice_tick(
+                confirmed(crate::voice::State::Starting, false, false),
+                &mut |_, _| {},
+            );
+            render(&mut deck, "implemented-voice-starting.png");
+            assert!(!deck.waveform_active());
+            deck.voice_tick(
+                confirmed(crate::voice::State::Recording, true, false),
+                &mut |_, _| {},
+            );
+            assert!(deck.waveform_active());
             // The waveform widget shows live levels and its duration timer while
             // this layer is displayed; entering starts the session.
             let mut feed_now = Instant::now();
@@ -808,9 +827,34 @@ Keys = [
             }
             render(&mut deck, "implemented-recording-dead.png");
             tap(&mut deck, "Stop", &mut commands);
-            assert_eq!(deck.active, deck.home);
+            assert!(deck.waveform_active()); // wait for receiver acknowledgement
+            deck.voice_tick(
+                confirmed(crate::voice::State::Transcribing, true, false),
+                &mut |_, _| {},
+            );
+            render(&mut deck, "implemented-voice-transcribing.png");
+            assert!(!deck.waveform_active());
+            deck.voice_tick(
+                confirmed(crate::voice::State::Error, true, true),
+                &mut |_, _| {},
+            );
+            render(&mut deck, "implemented-voice-recovery.png");
+            deck.voice_tick(
+                confirmed(crate::voice::State::Ready, false, false),
+                &mut |_, _| {},
+            );
+            render(&mut deck, "implemented-voice-ready.png");
             tap(&mut deck, "Mic", &mut commands);
+            deck.voice_tick(
+                confirmed(crate::voice::State::Recording, true, false),
+                &mut |_, _| {},
+            );
             tap(&mut deck, "Cancel", &mut commands);
+            assert!(deck.waveform_active());
+            deck.voice_tick(
+                confirmed(crate::voice::State::Idle, false, false),
+                &mut |_, _| {},
+            );
             assert_eq!(deck.active, deck.home);
         } else {
             // Settings remains reachable while the slider is expanded; handoff

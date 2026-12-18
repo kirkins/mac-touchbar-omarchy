@@ -27,6 +27,8 @@ ACTIONS = frozenset(("on", "off", "get"))
 LEVEL_GAIN = 96           # peak scaling, tuned for mastered music
 IDLE_TIMEOUT = 5.0        # seconds without a request before capture stops
 STALL_TIMEOUT = 2.0       # seconds without fresh samples before level reads 0
+SINK_CHECK_INTERVAL = 1.0 # route checks never run at the 20 Hz level cadence
+RESOLVE_TIMEOUT = 0.25   # each of the two resolver commands is bounded
 CHUNK = 4096
 
 
@@ -49,7 +51,7 @@ def resolve_sink():
     for command in (["omarchy-audio-output-sink"], ["pactl", "get-default-sink"]):
         try:
             result = subprocess.check_output(
-                command, text=True, timeout=3,
+                command, text=True, timeout=RESOLVE_TIMEOUT,
                 env={**os.environ, "LC_ALL": "C"}).strip()
         except (OSError, subprocess.SubprocessError):
             continue
@@ -68,12 +70,22 @@ class MonitorFeed:
     and closed either way so no stream or bytes outlive the visualizer.
     """
 
-    def __init__(self):
+    def __init__(self, clock=None):
         self.lock = threading.Lock()
+        # Spawn/retire operations serialize separately from quick level reads.
+        # Desired-state revisions let Off invalidate an in-flight route lookup
+        # without waiting for that lookup to finish first.
+        self.lifecycle = threading.Lock()
+        self.clock = clock or time.monotonic
+        self.enabled = False
+        self.revision = 0
         self.process = None
+        self.sink = None
         self.level = 0
         self.grown = None      # monotonic time of the newest sample
         self.last_poll = None  # monotonic time of the newest request
+        self.next_sink_check = 0
+        self.last_error = None
 
     def running(self):
         with self.lock:
@@ -81,40 +93,83 @@ class MonitorFeed:
 
     def start(self):
         with self.lock:
-            if self.process is not None and self.process.poll() is None:
-                return
-            self.process = None
-            self.level = 0
-            self.grown = None
-            self.last_poll = time.monotonic()
-        sink = resolve_sink()
-        try:
+            self.enabled = True
+            self.revision += 1
+            revision = self.revision
+            self.last_poll = self.clock()
+            self.next_sink_check = self.last_poll + SINK_CHECK_INTERVAL
+        with self.lifecycle:
+            with self.lock:
+                if not self._current_locked(revision):
+                    return
+                if self.process is not None and self.process.poll() is None:
+                    return
+            try:
+                process = self._replace_capture(resolve_sink(), revision)
+                if process is None:
+                    return
+                # Initial enable still fails fast for a broken capture. Route
+                # changes reconnect in the watchdog, never in level requests.
+                deadline = time.monotonic() + 2.0
+                while time.monotonic() < deadline:
+                    with self.lock:
+                        current = self._current_locked(revision)
+                        arrived = self.grown is not None and self.process is process
+                    if not current:
+                        self._stop_if_inactive()
+                        return
+                    if process.poll() is not None:
+                        raise MonitorError("Monitor capture exited without data")
+                    if arrived:
+                        return
+                    time.sleep(0.02)
+            except (MonitorError, OSError):
+                with self.lock:
+                    if self.revision == revision:
+                        self.enabled = False
+                        self.revision += 1
+                    process = self._detach_locked()
+                self._retire(process)
+                raise
+
+    def _current_locked(self, revision):
+        return (self.enabled and self.revision == revision
+                and self.last_poll is not None
+                and self.clock() - self.last_poll <= idle_timeout())
+
+    def _detach_locked(self):
+        process, self.process = self.process, None
+        self.sink = None
+        self.level = 0
+        self.grown = None
+        return process
+
+    def _replace_capture(self, sink, revision):
+        """Called with lifecycle held; an obsolete lookup can never spawn."""
+        with self.lock:
+            if not self._current_locked(revision):
+                return None
+            previous = self._detach_locked()
+        self._retire(previous)
+        with self.lock:
+            if not self._current_locked(revision):
+                return None
             # stdbuf -o0 keeps the pipe fresh: pw-cat otherwise buffers its
             # raw output in stdio chunks the live level feed cannot see yet.
-            process = subprocess.Popen(
-                ["stdbuf", "-o0", "pw-cat", "--record", "--rate", "16000",
-                 "--channels", "1", "--format", "s16", "--raw",
-                 "--target", sink + ".monitor", "-"],
-                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-        except OSError as error:
-            raise MonitorError("Cannot start the monitor capture") from error
-        threading.Thread(target=self.drain, args=(process,), daemon=True).start()
-        with self.lock:
+            try:
+                process = subprocess.Popen(
+                    ["stdbuf", "-o0", "pw-cat", "--record", "--rate", "16000",
+                     "--channels", "1", "--format", "s16", "--raw",
+                     "--target", sink + ".monitor", "-"],
+                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+            except OSError as error:
+                raise MonitorError("Cannot start the monitor capture") from error
+            # Publish before draining: even the first chunk belongs to this
+            # generation, and old readers cannot contribute stale samples.
             self.process = process
-        # Fail fast when the capture cannot run at all: either it exits, or
-        # samples arrive (silence included - the monitor always streams).
-        deadline = time.monotonic() + 2.0
-        while time.monotonic() < deadline:
-            if process.poll() is not None:
-                self.stop()
-                raise MonitorError("Monitor capture exited without data")
-            with self.lock:
-                arrived = self.grown is not None and self.process is process
-            if arrived:
-                return
-            time.sleep(0.02)
-        # Still alive but quiet: keep it; a stalled feed reads as silence.
-        return
+            self.sink = sink
+        threading.Thread(target=self.drain, args=(process,), daemon=True).start()
+        return process
 
     def drain(self, process):
         """Fold captured chunks into the latest peak until the pipe ends."""
@@ -131,29 +186,51 @@ class MonitorFeed:
                 samples.frombytes(data[:even])
                 peak = max(abs(min(samples)), abs(max(samples)))
                 with self.lock:
-                    if self.process is process:
+                    if self.enabled and self.process is process:
                         self.level = min(100, peak * LEVEL_GAIN // 32768)
-                        self.grown = time.monotonic()
+                        self.grown = self.clock()
         # Whatever ended the capture, the feed must not keep reporting a
         # stale level as if the monitor were still running.
         with self.lock:
             if self.process is process:
-                self.process = None
+                self.level = 0
                 self.grown = None
 
     def stop(self):
         with self.lock:
-            process, self.process = self.process, None
+            self.enabled = False
+            self.revision += 1
+            self.level = 0
             self.grown = None
+        with self.lifecycle:
+            self._stop_if_inactive()
+
+    def _stop_if_inactive(self):
+        """lifecycle held: recheck after lookup so lost consumers cannot restart."""
+        with self.lock:
+            if (self.enabled and self.last_poll is not None
+                    and self.clock() - self.last_poll <= idle_timeout()):
+                return False
+            self.enabled = False
+            self.revision += 1
+            process = self._detach_locked()
+        self._retire(process)
+        return True
+
+    @staticmethod
+    def _retire(process):
         if process is None:
             return
         if process.poll() is None:
-            process.terminate()
             try:
-                process.wait(timeout=5)
+                process.terminate()
+            except ProcessLookupError:
+                pass
+            try:
+                process.wait(timeout=0.5)
             except subprocess.TimeoutExpired:
                 process.kill()
-                process.wait(timeout=5)
+                process.wait(timeout=0.5)
         for stream in (process.stdout, process.stderr):
             try:
                 if stream is not None:
@@ -164,17 +241,61 @@ class MonitorFeed:
     def level_now(self):
         """Latest monitor level, or None when no capture is running."""
         with self.lock:
-            process, self.last_poll = self.process, time.monotonic()
+            process, self.last_poll = self.process, self.clock()
             level, grown = self.level, self.grown
-        if process is None:
-            return None
-        if grown is None or time.monotonic() - grown > STALL_TIMEOUT:
-            return 0
-        return level
+            if not self.enabled or process is None or process.poll() is not None:
+                return None
+            if grown is None or self.clock() - grown > STALL_TIMEOUT:
+                return 0
+            return level
 
     def note_request(self):
         with self.lock:
-            self.last_poll = time.monotonic()
+            self.last_poll = self.clock()
+
+    def maintain(self):
+        """One bounded route check, at most once a second while consumed."""
+        with self.lifecycle:
+            if self._stop_if_inactive():
+                return
+            with self.lock:
+                now = self.clock()
+                if now < self.next_sink_check:
+                    return
+                self.next_sink_check = now + SINK_CHECK_INTERVAL
+                revision = self.revision
+            try:
+                sink = resolve_sink()
+            except MonitorError as error:
+                # An unknown route must not keep showing the old output. Keep
+                # desired On while consumed so a later check can recover it.
+                with self.lock:
+                    if self.revision != revision:
+                        return
+                    process = self._detach_locked()
+                self._retire(process)
+                self._report_error(error)
+                return
+            if self._stop_if_inactive():
+                return
+            with self.lock:
+                if self.revision != revision:
+                    return
+                if (self.sink == sink and self.process is not None
+                        and self.process.poll() is None):
+                    self.last_error = None
+                    return
+            try:
+                self._replace_capture(sink, revision)
+                self.last_error = None
+            except MonitorError as error:
+                self._report_error(error)
+
+    def _report_error(self, error):
+        message = str(error)
+        if message != self.last_error:
+            print(message, file=sys.stderr, flush=True)
+            self.last_error = message
 
     def watchdog(self):
         """Stop the capture when nothing consumes it, even if the daemon
@@ -183,14 +304,7 @@ class MonitorFeed:
         pause = min(1.0, idle_timeout() / 2)
         while True:
             time.sleep(pause)
-            with self.lock:
-                process = self.process
-                last = self.last_poll
-            if (process is not None and last is not None
-                    and time.monotonic() - last > idle_timeout()):
-                print("Visualizer consumer idle; stopping monitor capture",
-                      file=sys.stderr, flush=True)
-                self.stop()
+            self.maintain()
 
 
 def handle(connection, feed, allowed_uids):

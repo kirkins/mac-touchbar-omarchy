@@ -7,7 +7,9 @@ import json
 import os
 from pathlib import Path
 import pwd
+import re
 import signal
+import shutil
 import socket
 import stat
 import struct
@@ -29,12 +31,43 @@ def daemon_uid():
         return 65534
 
 
-ACTIONS = frozenset(("start", "stop", "cancel"))
+ACTIONS = frozenset(("start", "stop", "cancel", "retry", "insert", "copy", "discard", "status", "state", "state-v2", "show"))
 LEVEL_GAIN = 160
+READY_CONFIRMATION_SECONDS = 1.5
+REASONS = frozenset(("none", "other", "saved_work", "window_changed", "focus_unavailable",
+                     "upload_failed", "provider_auth", "provider_rejected", "provider_unavailable",
+                     "rate_limited", "credentials", "microphone", "timeout", "typing_failed",
+                     "clipboard_failed", "invalid_response", "storage", "no_recording"))
 
 
 class VoiceError(Exception):
+    def __init__(self, message, reason="other"):
+        super().__init__(message)
+        self.reason = reason if reason in REASONS else "other"
+
+
+def error_reason(error):
+    if isinstance(error, VoiceError):
+        return error.reason
+    if isinstance(error, subprocess.TimeoutExpired):
+        return "timeout"
+    return "storage" if isinstance(error, OSError) else "other"
+
+
+class Cancelled(VoiceError):
     pass
+
+
+class SavedRecording:
+    """A private directory that survives process/service restarts until resolved."""
+    def __init__(self, path):
+        self.name = str(path)
+
+    def cleanup(self):
+        try:
+            shutil.rmtree(self.name)
+        except FileNotFoundError:
+            pass
 
 
 def notify(message):
@@ -53,11 +86,35 @@ def audio_source():
         rows = subprocess.check_output(
             ["pactl", "list", "sources", "short"], text=True, timeout=3)
     except (OSError, subprocess.SubprocessError) as error:
-        raise VoiceError("Cannot resolve the session microphone") from error
+        raise VoiceError("Cannot resolve the session microphone", "microphone") from error
     sources = {parts[1] for row in rows.splitlines() if len(parts := row.split()) >= 2}
     if name not in sources or name.endswith(".monitor"):
-        raise VoiceError("Selected microphone is unavailable or is a speaker monitor")
+        raise VoiceError("Selected microphone is unavailable or is a speaker monitor", "microphone")
     return name
+
+
+def focused_window_identity():
+    """Bounded Hyprland observation; never compare or retain window titles."""
+    try:
+        reply = subprocess.check_output(["hyprctl", "-j", "activewindow"], text=True, timeout=0.6)
+        if len(reply) > 32768:
+            return None
+        window = json.loads(reply)
+        if not isinstance(window, dict):
+            return None
+        stable = window.get("stableId")
+        if isinstance(stable, int) and not isinstance(stable, bool) and 0 < stable < 2**64:
+            return {"stableId": stable}
+        if isinstance(stable, str) and 0 < len(stable) <= 128 and not any(ord(c) < 32 for c in stable):
+            return {"stableId": stable}
+        address, pid = window.get("address"), window.get("pid")
+        if (isinstance(address, str) and re.fullmatch(r"0x[0-9a-fA-F]{1,32}", address)
+                and int(address, 16) != 0 and isinstance(pid, int) and not isinstance(pid, bool)
+                and 0 < pid < 2**31):
+            return {"address": address.lower(), "pid": pid}
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pass
+    return None
 
 
 class LevelFeed:
@@ -123,56 +180,224 @@ class LevelFeed:
 
 
 class Dictation:
-    def __init__(self, state_dir=None, credential_path=None):
+    def __init__(self, state_dir=None, credential_path=None, recovery_dir=None, credential_section="groq"):
         self.state_dir = Path(state_dir or Path(os.environ["XDG_RUNTIME_DIR"]) / "voice-dictate")
         self.state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-        # Cloud voice is opt-in. Never discover another application's key.
         self.credential_path = Path(credential_path) if credential_path else None
-        self.recording = None
+        self.credential_section = credential_section
+        # An explicit test state stays self-contained; live recovery survives logout.
+        state_home = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state"))
+        self.recovery_dir = Path(recovery_dir or (self.state_dir.parent / (self.state_dir.name + "-saved")
+                                                  if state_dir else state_home / "voice-dictate"))
+        self.recovery_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        info = self.recovery_dir.lstat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+            raise VoiceError("Voice recovery directory must be user-owned mode 0700")
+        pending = self.recovery_dir / "pending"
+        if pending.exists():
+            info = pending.lstat()
+            if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+                raise VoiceError("Invalid voice recovery directory")
+        self.recording = SavedRecording(pending) if pending.exists() else None
         self.recorder = None
+        self.process = None
         self.output = None
         self.levels = LevelFeed()
+        self.capture_lock = threading.RLock()
+        self.cancel_event = threading.Event()
+        self.shutting_down = False
+        self.operation = threading.Lock()
+        self.state_lock = threading.Lock()
+        self.state = "error" if self.recording else "idle"
+        self.error = "Saved dictation is available for recovery" if self.recording else ""
+        self.reason = "saved_work" if self.recording else "none"
+        self.ready_until = None
+
+    def set_state(self, state, error="", reason="other"):
+        with self.state_lock:
+            self.state, self.error = state, error
+            self.reason = (reason if reason in REASONS else "other") if state == "error" else "none"
+            # Only completed insertion is transient. Copy and error states keep
+            # their pending work and recovery controls until explicitly resolved.
+            self.ready_until = (time.monotonic() + READY_CONFIRMATION_SECONDS
+                                if state == "ready" and self.recording is None else None)
+
+    def snapshot(self):
+        self.refresh_capture_health()
+        with self.state_lock:
+            # The Touch Bar polls this endpoint even when the state is unchanged.
+            # Publishing Idle after the confirmation uses its normal return-home
+            # transition without another timer thread or repeated deadline resets.
+            if self.ready_until is not None and time.monotonic() >= self.ready_until:
+                self.state, self.error, self.ready_until = "idle", "", None
+                self.reason = "none"
+            state, error, reason = self.state, self.error, self.reason
+        recording = self.recording
+        directory = Path(recording.name) if recording else None
+        return {"state": state, "audio": bool(directory and ((directory / "audio.raw").exists()
+                                                               or (directory / "audio.wav").exists())),
+                "text": bool(directory and (directory / "transcript.txt").exists()),
+                "error": error, "reason": reason, "recovery_dir": str(directory) if directory else None}
+
+    def refresh_capture_health(self):
+        """A passive poll detects a dead capture without waiting on lifecycle work.
+
+        Start/Stop/Cancel own the capture lock. A busy capture simply waits for
+        the next status poll; an intentional Stop or shutdown is never reported
+        as a dropout. The child writes directly to the raw file descriptor, so
+        its exited capture is already readable. Keep the parent handle for
+        Retry/Stop/Cancel/shutdown to flush: durability I/O never runs in a poll.
+        """
+        if self.shutting_down or not self.capture_lock.acquire(blocking=False):
+            return
+        try:
+            with self.state_lock:
+                if self.state != "recording" or self.cancel_event.is_set():
+                    return
+            recorder = self.recorder
+            if recorder is None or recorder.poll() is None:
+                return
+            self.recorder = None
+            self.levels.stop()
+            with self.state_lock:
+                # Respect a concurrent Stop/Cancel/shutdown decision.
+                if self.state == "recording" and not self.cancel_event.is_set() and not self.shutting_down:
+                    self.state, self.error, self.reason = "error", "Recorder exited; audio saved for Retry", "microphone"
+                    self.ready_until = None
+        finally:
+            self.capture_lock.release()
+
+    def check_cancelled(self):
+        if self.cancel_event.is_set():
+            raise Cancelled("Cancelled")
+
+    def request(self, action):
+        """Accept an operation without holding up status, levels, or Cancel."""
+        if action in ("status", "state", "state-v2"):
+            return self.snapshot()
+        if action == "show":
+            return {**self.snapshot(), "transcript": self.saved_text()}
+        if action in ("cancel", "discard"):
+            self.cancel_event.set()
+            process = self.process
+            if process is not None and process.poll() is None:
+                try:
+                    process.terminate()
+                except ProcessLookupError:
+                    pass
+            self.set_state("cancelling")
+            if self.operation.acquire(blocking=False):
+                try:
+                    self.discard()
+                    self.set_state("idle")
+                finally:
+                    self.operation.release()
+            return self.snapshot()
+        if action not in ACTIONS:
+            raise VoiceError("Invalid action")
+        if not self.operation.acquire(blocking=False):
+            raise VoiceError("Voice input is busy; use Cancel to stop it")
+        if action == "start" and self.recording is not None:
+            self.operation.release()
+            raise VoiceError("Resolve the saved dictation before starting another")
+        if action in ("retry", "insert", "copy") and self.recorder is not None:
+            self.operation.release()
+            raise VoiceError("Stop or Cancel the recording first")
+        self.cancel_event.clear()
+        self.set_state({"start": "starting", "stop": "transcribing", "retry": "transcribing",
+                        "insert": "inserting", "copy": "copying"}[action])
+        def work():
+            try:
+                self.dispatch(action)
+            except Cancelled:
+                if not self.shutting_down:
+                    self.discard()
+                    self.set_state("idle")
+            except (VoiceError, OSError, ValueError, subprocess.SubprocessError) as error:
+                message = str(error) if isinstance(error, VoiceError) else "Voice operation failed; saved audio/text is available"
+                self.set_state("error", message, error_reason(error))
+                notify(message)
+            finally:
+                if self.cancel_event.is_set() and not self.shutting_down:
+                    self.discard()
+                    self.set_state("idle")
+                self.operation.release()
+        threading.Thread(target=work, daemon=True).start()
+        return self.snapshot()
 
     def dispatch(self, action):
         if action not in ACTIONS:
             raise VoiceError("Invalid action")
-        getattr(self, action)()
+        try:
+            if action == "insert":
+                return self.insert_saved()
+            if action == "copy":
+                return self.copy_saved()
+            if action == "retry":
+                return self.retry()
+            if action in ("state", "state-v2", "status"):
+                return self.snapshot()
+            if action == "show":
+                return self.saved_text()
+            return getattr(self, action)()
+        except (VoiceError, OSError, ValueError) as error:
+            if not isinstance(error, Cancelled):
+                self.set_state("error", str(error) if isinstance(error, VoiceError) else "Voice operation failed", error_reason(error))
+            raise
 
     def start(self):
-        if self.recorder is not None:
-            if self.recorder.poll() is None:
-                notify("Already recording")
-                return
-            self.discard()
-        self.credential()
-        source = audio_source()
-        self.recording = tempfile.TemporaryDirectory(prefix="recording-", dir=self.state_dir)
-        raw = Path(self.recording.name) / "audio.raw"
-        self.output = raw.open("wb")
+        with self.capture_lock:
+            return self._start()
+
+    def _start(self):
+        if self.recorder is not None and self.recorder.poll() is None:
+            return
+        if self.recording is not None:
+            raise VoiceError("Resolve the saved dictation before starting another")
+        self.set_state("starting")
         try:
-            # stdbuf -o0 keeps the capture tail fresh: pw-cat otherwise
-            # buffers its raw output in ~8 KB stdio chunks, which at this
-            # stream is a quarter second of audio the live level feed
-            # cannot see yet. Unbuffered the bytes land per quantum
-            # (~21 ms) while the file content stays byte-identical.
-            self.recorder = subprocess.Popen(
-                ["stdbuf", "-o0", "pw-cat", "--record", "--rate", "16000", "--channels", "1",
-                 "--format", "s16", "--raw", "--target", source, "-"],
-                stdout=self.output, stderr=subprocess.DEVNULL)
+            self.credential()
+            self.check_cancelled()
+            source = audio_source()
+            self.check_cancelled()
+            directory = self.recovery_dir / "pending"
+            directory.mkdir(mode=0o700)
+            self.recording = SavedRecording(directory)
+            self.save_focus_origin(directory)
+            raw = directory / "audio.raw"
+            fd = os.open(raw, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            self.output = os.fdopen(fd, "wb")
+            try:
+                self.recorder = subprocess.Popen(
+                    ["stdbuf", "-o0", "pw-cat", "--record", "--rate", "16000", "--channels", "1",
+                     "--format", "s16", "--raw", "--target", source, "-"],
+                    stdout=self.output, stderr=subprocess.DEVNULL)
+            except OSError as error:
+                raise VoiceError("Cannot start microphone capture", "microphone") from error
             deadline = time.monotonic() + 3
             while self.recorder.poll() is None and raw.stat().st_size < 1600:
+                self.check_cancelled()
                 if time.monotonic() >= deadline:
                     break
                 time.sleep(0.05)
+            self.check_cancelled()
             if self.recorder.poll() is not None or raw.stat().st_size < 1600:
-                raise VoiceError("Microphone produced no capture data")
+                raise VoiceError("Microphone produced no capture data", "microphone")
         except (OSError, VoiceError):
-            self.discard()
+            if self.shutting_down:
+                self.finish_capture()
+            else:
+                self.discard()
             raise
         self.levels.start(raw)
+        self.set_state("recording")
         notify("Recording… press Stop to transcribe, or Cancel to discard")
 
     def finish_capture(self):
+        with self.capture_lock:
+            self._finish_capture()
+
+    def _finish_capture(self):
         self.levels.stop()
         if self.recorder is not None:
             if self.recorder.poll() is None:
@@ -184,6 +409,8 @@ class Dictation:
                     self.recorder.wait(timeout=5)
             self.recorder = None
         if self.output is not None:
+            self.output.flush()
+            os.fsync(self.output.fileno())
             self.output.close()
             self.output = None
 
@@ -194,32 +421,169 @@ class Dictation:
             self.recording = None
 
     def cancel(self):
+        self.cancel_event.set()
         self.discard()
+        self.set_state("idle")
         notify("Cancelled")
+
+    def saved_text(self):
+        if self.recording is None:
+            raise VoiceError("No saved transcript", "no_recording")
+        path = Path(self.recording.name) / "transcript.txt"
+        try:
+            return path.read_text()
+        except OSError:
+            raise VoiceError("No saved transcript; retry transcription first", "no_recording") from None
+
+    def save_focus_origin(self, directory):
+        session = os.environ.get("HYPRLAND_INSTANCE_SIGNATURE") or None
+        origin = {"session": session[:256] if session else None,
+                  "identity": focused_window_identity() if session else None}
+        temporary = directory / "focus.json.part"
+        fd = os.open(temporary, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        with os.fdopen(fd, "w") as output:
+            json.dump(origin, output)
+            output.flush()
+            os.fsync(output.fileno())
+        os.replace(temporary, directory / "focus.json")
+        self.sync_recovery()
+
+    def guard_automatic_insertion(self):
+        session = os.environ.get("HYPRLAND_INSTANCE_SIGNATURE") or None
+        try:
+            path = Path(self.recording.name) / "focus.json"
+            if path.stat().st_size > 4096:
+                raise ValueError("Invalid focus origin")
+            origin = json.loads(path.read_text())
+            if not isinstance(origin, dict):
+                raise ValueError("Invalid focus origin")
+        except (OSError, ValueError):
+            if not session:
+                return  # Standalone integration without Hyprland retains its existing behavior.
+            raise VoiceError("Cannot confirm the original window; transcript saved. Use Insert or Copy", "focus_unavailable") from None
+        if not origin.get("session") and not session:
+            return
+        current = focused_window_identity()
+        if origin.get("identity") is None or current is None:
+            raise VoiceError("Focused window cannot be confirmed; transcript saved. Use Insert or Copy", "focus_unavailable")
+        if origin.get("session") != session or current != origin["identity"]:
+            raise VoiceError("Focused window changed; transcript saved. Use Insert or Copy", "window_changed")
+
+    def saved_wav(self):
+        if self.recording is None:
+            raise VoiceError("No saved recording", "no_recording")
+        directory = Path(self.recording.name)
+        wav = directory / "audio.wav"
+        if not wav.exists():
+            raw = directory / "audio.raw"
+            if not raw.exists() or raw.stat().st_size < 1600:
+                raise VoiceError("Recording is too short to transcribe", "no_recording")
+            temporary = directory / "audio.wav.part"
+            fd = os.open(temporary, os.O_CREAT | os.O_TRUNC | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+            with raw.open("rb") as capture, os.fdopen(fd, "wb") as destination:
+                with wave.open(destination, "wb") as output:
+                    output.setparams((1, 2, 16000, 0, "NONE", "not compressed"))
+                    while chunk := capture.read(65536):
+                        self.check_cancelled()
+                        output.writeframes(chunk[:len(chunk) // 2 * 2])
+                destination.flush()
+                os.fsync(destination.fileno())
+            self.check_cancelled()
+            os.replace(temporary, wav)
+            self.sync_recovery()
+        return wav
+
+    def sync_recovery(self):
+        fd = os.open(self.recording.name, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
 
     def stop(self):
         if self.recording is None:
-            notify("Not recording")
+            self.set_state("idle")
             return
-        try:
-            if self.recorder is None or self.recorder.poll() is not None:
-                raise VoiceError("Recorder exited before Stop")
+        if self.recorder is None or self.recorder.poll() is not None:
             self.finish_capture()
-            directory = Path(self.recording.name)
-            data = (directory / "audio.raw").read_bytes()
-            if len(data) < 1600:
-                raise VoiceError("Recording is too short to transcribe")
-            wav = directory / "audio.wav"
-            with wave.open(str(wav), "wb") as output:
-                output.setparams((1, 2, 16000, 0, "NONE", "not compressed"))
-                output.writeframes(data[:len(data) // 2 * 2])
-            self.insert(self.transcribe(wav))
+            raise VoiceError("Recorder exited before Stop; audio saved for Retry", "microphone")
+        self.finish_capture()
+        self.retry()
+
+    def retry(self):
+        self.check_cancelled()
+        self.set_state("transcribing")
+        # A passive dropout poll leaves durability work off its socket thread.
+        # Saved-work/operation gating keeps a new capture out until this handle
+        # is resolved, and cancellation still owns the ordinary cleanup path.
+        self.finish_capture()
+        self.check_cancelled()
+        if not self.snapshot()["text"]:
+            text = self.transcribe(self.saved_wav())
+            self.check_cancelled()
+            path = Path(self.recording.name) / "transcript.txt"
+            temporary = Path(self.recording.name) / "transcript.txt.part"
+            fd = os.open(temporary, os.O_CREAT | os.O_TRUNC | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+            with os.fdopen(fd, "w") as transcript:
+                transcript.write(text)
+                transcript.flush()
+                os.fsync(transcript.fileno())
+            self.check_cancelled()
+            os.replace(temporary, path)
+            self.sync_recovery()
+        self.insert_saved(automatic=True)
+
+    def insert_saved(self, automatic=False):
+        self.check_cancelled()
+        if automatic:
+            self.guard_automatic_insertion()
+        self.check_cancelled()
+        self.set_state("inserting")
+        self.insert(self.saved_text())
+        self.check_cancelled()
+        self.discard()
+        self.set_state("ready")
+
+    def copy_saved(self):
+        self.check_cancelled()
+        self.set_state("copying")
+        try:
+            result = self.run_process(["wl-copy"], timeout=5, input=self.saved_text())
+        except OSError as error:
+            raise VoiceError("Clipboard copy failed; transcript saved", "clipboard_failed") from error
+        if result.returncode:
+            raise VoiceError("Clipboard copy failed; transcript saved", "clipboard_failed")
+        self.set_state("ready")
+        notify("Transcript copied; retained until Insert or Discard")
+
+    def run_process(self, args, timeout, input=None):
+        """Bounded cancellable subprocess; Cancel never waits on an HTTP timeout."""
+        self.check_cancelled()
+        process = subprocess.Popen(args, stdin=subprocess.PIPE if input is not None else subprocess.DEVNULL,
+                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.process = process
+        deadline = time.monotonic() + timeout
+        first = True
+        try:
+            while True:
+                self.check_cancelled()
+                try:
+                    stdout, stderr = process.communicate(input=input if first else None, timeout=0.1)
+                    self.check_cancelled()
+                    return subprocess.CompletedProcess(args, process.returncode, stdout, stderr)
+                except subprocess.TimeoutExpired:
+                    first = False
+                    if time.monotonic() >= deadline:
+                        raise VoiceError("Voice operation timed out; audio/text saved", "timeout")
         finally:
-            self.discard()
+            if process.poll() is None:
+                process.kill()
+                process.communicate()
+            self.process = None
 
     def credential(self):
         if self.credential_path is None:
-            raise VoiceError("Cloud voice is not configured; supply --credential-file")
+            raise VoiceError("Cloud voice is not configured; supply --credential-file", "credentials")
         try:
             fd = os.open(self.credential_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
             with os.fdopen(fd, "rb") as source:
@@ -230,14 +594,14 @@ class Dictation:
                 contents = source.read(65537)
                 if len(contents) > 65536:
                     raise ValueError("Credential file too large")
-            key = tomllib.loads(contents.decode("utf-8"))["groq"]["api_key"]
+            key = tomllib.loads(contents.decode("utf-8"))[self.credential_section]["api_key"]
             if (not isinstance(key, str) or not key
                     or any(ord(char) <= 32 or ord(char) == 127 for char in key)):
                 raise ValueError("Invalid credential")
         except (OSError, KeyError, ValueError, TypeError):
             raise VoiceError(
                 "Cannot read cloud voice credentials; use a user-owned mode-0600 "
-                "TOML file with [groq].api_key") from None
+                "TOML file with [groq].api_key", "credentials") from None
         return key
 
     def transcribe(self, wav):
@@ -247,47 +611,74 @@ class Dictation:
             auth.write_text("Authorization: Bearer " + key + "\n")
             auth.chmod(0o600)
             response = Path(temporary) / "response.json"
+            upload, mime = wav, "audio/wav"
+            encoded = Path(temporary) / "audio.ogg"
             try:
-                result = subprocess.run(
+                result = self.run_process(
+                    ["ffmpeg", "-nostdin", "-loglevel", "error", "-y", "-i", str(wav),
+                     "-ac", "1", "-c:a", "libopus", "-b:a", "24k", "-application", "voip", str(encoded)], 30)
+                if result.returncode == 0 and encoded.stat().st_size > 0:
+                    upload, mime = encoded, "audio/ogg"
+            except OSError:
+                pass
+            try:
+                result = self.run_process(
                     ["curl", "--silent", "--show-error", "--max-time", "90",
                      "--output", str(response), "--write-out", "%{http_code}",
                      "https://api.groq.com/openai/v1/audio/transcriptions",
                      "--header", "@" + str(auth), "--form", "model=whisper-large-v3-turbo",
-                     "--form", "response_format=json", "--form", "file=@" + str(wav) + ";type=audio/wav"],
-                    capture_output=True, text=True, timeout=95)
-            except (OSError, subprocess.TimeoutExpired) as error:
-                raise VoiceError("Transcription transport failed or timed out") from error
+                     "--form", "response_format=json", "--form", "file=@" + str(upload) + ";type=" + mime],
+                    timeout=95)
+            except subprocess.TimeoutExpired as error:
+                raise VoiceError("Transcription transport timed out", "timeout") from error
+            except OSError as error:
+                raise VoiceError("Transcription transport failed", "upload_failed") from error
             if result.returncode:
                 detail = result.stderr.strip().replace(key, "[redacted]")[:240]
-                raise VoiceError(f"Transcription transport failed ({result.returncode}): {detail}")
+                reason = "timeout" if result.returncode == 28 else "upload_failed"
+                raise VoiceError(f"Transcription transport failed ({result.returncode}): {detail}", reason)
             status = result.stdout.strip()
+            if status != "200":
+                try:
+                    body = json.loads(response.read_text())
+                except (OSError, ValueError):
+                    body = None
+                provider_error = body.get("error") if isinstance(body, dict) else None
+                detail = str(provider_error.get("message", "Request rejected")) if isinstance(provider_error, dict) else "Request rejected"
+                reason = ("provider_auth" if status in ("401", "403") else "rate_limited" if status == "429"
+                          else "provider_unavailable" if status.startswith("5") else "provider_rejected")
+                raise VoiceError(f"Transcription failed (HTTP {status}): {detail.replace(key, '[redacted]')[:240]}", reason)
             try:
                 body = json.loads(response.read_text())
             except (OSError, ValueError) as error:
-                raise VoiceError(f"Transcription returned invalid JSON (HTTP {status})") from error
-            if status != "200":
-                provider_error = body.get("error") if isinstance(body, dict) else None
-                detail = str(provider_error.get("message", "Request rejected")) if isinstance(provider_error, dict) else "Request rejected"
-                raise VoiceError(f"Transcription failed (HTTP {status}): {detail.replace(key, '[redacted]')[:240]}")
+                raise VoiceError(f"Transcription returned invalid JSON (HTTP {status})", "invalid_response") from error
             text = body.get("text") if isinstance(body, dict) else None
             if not isinstance(text, str) or not text.strip():
-                raise VoiceError("Transcription returned no text")
+                raise VoiceError("Transcription returned no text", "invalid_response")
             return text.strip()
 
     def insert(self, text):
         try:
-            result = subprocess.run(["wtype", "--", text], stdout=subprocess.DEVNULL,
-                                    stderr=subprocess.DEVNULL, timeout=10)
-        except (OSError, subprocess.TimeoutExpired) as error:
-            raise VoiceError("Text insertion failed or timed out") from error
+            result = self.run_process(["wtype", "--", text], timeout=10)
+        except subprocess.TimeoutExpired as error:
+            raise VoiceError("Text insertion timed out", "timeout") from error
+        except OSError as error:
+            raise VoiceError("Text insertion failed", "typing_failed") from error
+        detail = " ".join(result.stderr.split())[:240]
         if result.returncode:
-            raise VoiceError(f"Text insertion failed (exit {result.returncode})")
+            suffix = f": {detail}" if detail else ""
+            raise VoiceError(f"Text insertion failed (exit {result.returncode}){suffix}", "typing_failed")
+        if detail:
+            # wtype can exit 0 after a Wayland protocol error (e.g. wl_display#1: error 2: no memory
+            # when /tmp is full and the synthetic keymap is 0 bytes); keep the transcript saved.
+            raise VoiceError(f"Text insertion failed: {detail}", "typing_failed")
         notify(f"Typed {len(text)} characters")
 
 
 class Receiver:
-    def __init__(self, handler, address=None, allowed_uids=None):
+    def __init__(self, handler, address=None, allowed_uids=None, engine=None):
         self.handler = handler
+        self.engine = engine
         self.address = address or "\0dfr-voice-" + str(os.getuid())
         self.allowed_uids = {os.getuid(), daemon_uid()} if allowed_uids is None else set(allowed_uids)
         self.lock = threading.Lock()
@@ -309,13 +700,25 @@ class Receiver:
                 action = request.decode("ascii")
                 if action not in ACTIONS:
                     raise VoiceError("Invalid action")
-                if not self.lock.acquire(blocking=False):
-                    raise VoiceError("Voice input is busy; retry after transcription finishes")
-                try:
-                    self.handler(action)
-                finally:
-                    self.lock.release()
-                reply = {"ok": True}
+                if action == "show" and uid != os.getuid():
+                    raise VoiceError("Only the desktop user can read saved transcript text")
+                if self.engine is not None:
+                    result = self.engine.request(action)
+                    if action in ("state", "state-v2"):
+                        reply = f"{result['state']} {int(result['audio'])} {int(result['text'])}"
+                        if action == "state-v2":
+                            reply += " " + result["reason"]
+                        connection.sendall(reply.encode("ascii"))
+                        return
+                    reply = {"ok": True, **result}
+                else:
+                    if not self.lock.acquire(blocking=False):
+                        raise VoiceError("Voice input is busy; retry after transcription finishes")
+                    try:
+                        self.handler(action)
+                    finally:
+                        self.lock.release()
+                    reply = {"ok": True}
             except (VoiceError, OSError, ValueError) as error:
                 message = str(error) if isinstance(error, VoiceError) else "Voice input operation failed"
                 print(message, file=sys.stderr, flush=True)
@@ -390,8 +793,10 @@ def main():
     parser.add_argument("file", nargs="?")
     parser.add_argument("--credential-file", metavar="PATH",
                         help="explicit user-owned mode-0600 TOML file with [groq].api_key")
+    parser.add_argument("--credential-section", choices=("groq", "stt"), default="groq",
+                        help="explicit TOML section for an existing credential file (default: groq)")
     args = parser.parse_args()
-    engine = Dictation(credential_path=args.credential_file)
+    engine = Dictation(credential_path=args.credential_file, credential_section=args.credential_section)
     if args.mode == "transcribe-file":
         if not args.file:
             parser.error("transcribe-file requires a WAV file")
@@ -404,9 +809,14 @@ def main():
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
     try:
         threading.Thread(target=serve_levels, args=(engine.levels,), daemon=True).start()
-        Receiver(engine.dispatch).serve()
+        Receiver(engine.dispatch, engine=engine).serve()
     finally:
-        engine.discard()
+        # Preserve an unfinished recording for recovery on the next login.
+        engine.shutting_down = True
+        engine.cancel_event.set()
+        if engine.process is not None and engine.process.poll() is None:
+            engine.process.terminate()
+        engine.finish_capture()
     return 0
 
 

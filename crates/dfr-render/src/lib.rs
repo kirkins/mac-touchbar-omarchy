@@ -43,6 +43,8 @@ pub mod now_playing;
 pub mod pet;
 pub mod slider;
 pub mod themes;
+pub mod voice;
+pub mod vpn;
 pub mod waveform;
 
 use crate::appearance::AccentPaint;
@@ -66,12 +68,12 @@ pub const BUTTON_COLOR_ACTIVE: f64 = 0.400;
 pub const PIXEL_SHIFT_WIDTH_PX: u64 = 22;
 const TIMEOUT_MS: i32 = 10 * 1000;
 
-/// Charging is the only state that changes how a battery renders: charging
-/// sources draw the charging icons and keep the charging green, every other
-/// state draws the plain icons and escalates by its charge fraction.
+/// Charging sources keep their charging icons/green. Only an explicitly
+/// discharging source escalates; held, idle and unknown states stay neutral.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BatteryState {
     NotCharging,
+    Discharging,
     Charging,
 }
 
@@ -449,6 +451,7 @@ fn read_battery_sources(root: &Path) -> Vec<BatterySource> {
         let capacity = capacity.min(100);
         let state = match read("status").as_deref().map(str::trim) {
             Some("Charging" | "Full") => BatteryState::Charging,
+            Some("Discharging") => BatteryState::Discharging,
             _ => BatteryState::NotCharging,
         };
         let label: String = read("model_name")
@@ -970,6 +973,9 @@ impl Button {
                 if source.state == BatteryState::Charging {
                     return ButtonAccent::Green;
                 }
+                if source.state != BatteryState::Discharging {
+                    return fallback;
+                }
                 return match escalation.alert(source.capacity) {
                     BatteryAlert::Critical => escalation.critical_accent,
                     BatteryAlert::Warning => escalation.warning_accent,
@@ -1450,6 +1456,11 @@ pub struct LayerDeck {
     // the theme's name, the label to restore, and when. `None` whenever
     // no flash is pending.
     theme_flash: Option<ThemeFlash>,
+    voice_snapshot: Option<voice::Snapshot>,
+    voice_layer: Option<usize>,
+    voice_requested: bool,
+    vpn: vpn::Presentation,
+    vpn_epoch: u64,
 }
 
 /// How long the cycle button shows the applied theme's name before
@@ -1506,7 +1517,7 @@ impl LayerDeck {
                 .iter()
                 .any(|(_, button)| button.action == ButtonAction::VolumeSlider)
         });
-        Self {
+        let mut deck = Self {
             layers: layers.into_iter().map(|(_, layer)| layer).collect(),
             names,
             viz_view_of,
@@ -1522,7 +1533,14 @@ impl LayerDeck {
             mute: MuteWatch::default(),
             volume_sliders,
             theme_flash: None,
-        }
+            voice_snapshot: None,
+            voice_layer: None,
+            voice_requested: false,
+            vpn: vpn::Presentation::default(),
+            vpn_epoch: 0,
+        };
+        deck.vpn_tick(None, Instant::now());
+        deck
     }
 
     pub fn current(&self) -> &FunctionLayer {
@@ -1531,6 +1549,212 @@ impl LayerDeck {
 
     pub fn current_mut(&mut self) -> &mut FunctionLayer {
         &mut self.layers[self.active]
+    }
+
+    /// The fixed voice client opts a deck into confirmed lifecycle feedback.
+    /// Arbitrary shell commands keep their configured behavior.
+    pub fn voice_enabled(&self) -> bool {
+        self.layers.iter().any(|layer| {
+            layer.buttons.iter().any(|(_, b)| {
+                b.action
+                    .command()
+                    .is_some_and(|c| c == "voice-dictate-user start")
+            })
+        })
+    }
+
+    /// Replace only the generated voice strip, and only with receiver-reported
+    /// state. No transition here starts capture or performs a command.
+    pub fn voice_tick(
+        &mut self,
+        snapshot: Option<voice::Snapshot>,
+        emit: &mut impl FnMut(&[Key], bool),
+    ) -> bool {
+        use voice::State;
+        let Some(snapshot) = snapshot else {
+            return false;
+        };
+        if !self.voice_enabled() || self.voice_snapshot == Some(snapshot) {
+            return false;
+        }
+        let prior = self.voice_snapshot;
+        self.voice_snapshot = Some(snapshot);
+        let was_visible = self.voice_layer == Some(self.active);
+        if was_visible {
+            self.release_all(emit);
+        }
+        let label = |text: &str, action: ButtonAction, stretch| ButtonConfig {
+            text: Some(text.into()),
+            action,
+            stretch: Some(stretch),
+            accent: Some(
+                if snapshot.state == State::Error || snapshot.state == State::Unavailable {
+                    ButtonAccent::Red
+                } else if snapshot.state == State::Ready {
+                    ButtonAccent::Green
+                } else {
+                    ButtonAccent::Cyan
+                },
+            ),
+            ..ButtonConfig::default()
+        };
+        let command = |text: &str, action: &str| {
+            label(
+                text,
+                ButtonAction::Command(format!("voice-dictate-user {action}")),
+                1,
+            )
+        };
+        let home = || {
+            label(
+                "Home",
+                ButtonAction::SwitchLayer(
+                    self.names
+                        .iter()
+                        .find(|(_, i)| **i == self.home)
+                        .map(|(name, _)| name.clone())
+                        .unwrap_or_default(),
+                ),
+                1,
+            )
+        };
+        let mut buttons = Vec::new();
+        match snapshot.state {
+            State::Recording => {
+                buttons.push(command("Cancel", "cancel"));
+                buttons.push(ButtonConfig {
+                    waveform: Some(true),
+                    stretch: Some(3),
+                    ..ButtonConfig::default()
+                });
+                buttons.push(command("Stop", "stop"));
+            }
+            State::Starting
+            | State::Transcribing
+            | State::Inserting
+            | State::Copying
+            | State::Cancelling => {
+                buttons.push(command("Cancel", "cancel"));
+                buttons.push(label(
+                    match snapshot.state {
+                        State::Starting => "Starting…",
+                        State::Cancelling => "Cancelling…",
+                        State::Inserting => "Inserting…",
+                        State::Copying => "Copying…",
+                        _ => "Transcribing…",
+                    },
+                    ButtonAction::Keys(vec![]),
+                    3,
+                ));
+                buttons.push(home());
+            }
+            State::Ready | State::Error => {
+                buttons.push(home());
+                let status = if snapshot.state == State::Error {
+                    let reason = snapshot.reason.label();
+                    if snapshot.text {
+                        format!("{reason} · text saved")
+                    } else if snapshot.audio {
+                        format!("{reason} · audio saved")
+                    } else {
+                        reason.into()
+                    }
+                } else if snapshot.text {
+                    "Copied · text saved".into()
+                } else {
+                    "Ready · typed".into()
+                };
+                buttons.push(label(&status, ButtonAction::Keys(vec![]), 2));
+                if snapshot.text {
+                    buttons.push(command("Insert", "insert"));
+                    buttons.push(command("Copy", "copy"));
+                } else if snapshot.audio {
+                    buttons.push(command("Retry", "retry"));
+                }
+                if snapshot.audio || snapshot.text {
+                    buttons.push(command("Discard", "discard"));
+                } else {
+                    buttons.push(command("Mic", "start"));
+                }
+            }
+            State::Unavailable => {
+                buttons.push(home());
+                buttons.push(label("Voice unavailable", ButtonAction::Keys(vec![]), 3));
+                buttons.push(command("Retry", "start"));
+            }
+            State::Idle => {
+                buttons.push(home());
+            }
+        }
+        let layer = FunctionLayer::with_config(buttons).expect("fixed voice controls are valid");
+        let index = match self.voice_layer {
+            Some(index) => {
+                self.layers[index] = layer;
+                index
+            }
+            None => {
+                let index = self.layers.len();
+                self.layers.push(layer);
+                self.voice_layer = Some(index);
+                index
+            }
+        };
+        let reveal = (!matches!(snapshot.state, State::Idle | State::Unavailable)
+            && prior.map(|p| p.state) != Some(snapshot.state))
+            || (snapshot.state == State::Unavailable && self.voice_requested);
+        if snapshot.state != State::Idle {
+            self.voice_requested = false;
+        }
+        // If Fn temporarily covers the completion strip, its release should
+        // restore Home after completion rather than the now-idle voice strip.
+        if snapshot.state == State::Idle && self.fn_return == Some(index) {
+            self.fn_return = Some(self.home);
+        }
+        if snapshot.state == State::Idle && was_visible {
+            self.switch_to(self.home, emit);
+        } else if reveal {
+            self.switch_to(index, emit);
+        }
+        true
+    }
+
+    /// Poll only while the existing opt-in VPN button is visible or awaiting a result.
+    pub fn vpn_active(&self) -> bool {
+        self.vpn.pending()
+            || self
+                .current()
+                .buttons
+                .iter()
+                .any(|(_, b)| b.action.command() == Some(vpn::TOGGLE_COMMAND))
+    }
+
+    pub fn vpn_epoch(&self) -> u64 {
+        self.vpn_epoch
+    }
+
+    pub fn vpn_tick(&mut self, observation: Option<vpn::State>, now: Instant) -> bool {
+        // Responses arriving after a view was closed cannot authorize its
+        // next visit. Pending switches keep observation active through nav.
+        self.vpn
+            .update(if self.vpn_active() { observation } else { None }, now);
+        let (label, accent) = self.vpn.paint();
+        let mut changed = false;
+        for layer in &mut self.layers {
+            for (_, button) in &mut layer.buttons {
+                if button.action.command() != Some(vpn::TOGGLE_COMMAND) {
+                    continue;
+                }
+                if !matches!(&button.image, ButtonImage::Text(text) if text == label)
+                    || button.accent != Some(accent)
+                {
+                    button.image = ButtonImage::Text(label.into());
+                    button.accent = Some(accent);
+                    button.changed = true;
+                    changed = true;
+                }
+            }
+        }
+        changed
     }
 
     /// Whether the pet's own layer is the one displayed; the pet exists
@@ -1726,8 +1950,15 @@ impl LayerDeck {
         if target >= self.layers.len() || target == self.active {
             return false;
         }
+        let vpn_was_active = self.vpn_active();
         self.release_all(emit_keys);
         self.active = target;
+        if !vpn_was_active && self.vpn_active() {
+            self.vpn_epoch = self.vpn_epoch.wrapping_add(1);
+            self.vpn.begin_checking();
+            // Paint before another touch in the same input batch can route.
+            self.vpn_tick(None, Instant::now());
+        }
         true
     }
 
@@ -1799,6 +2030,14 @@ impl LayerDeck {
         if !self.current().viz_view && self.current().visualizer == Some(button) {
             return self.toggle_visualizer(emit_keys);
         }
+        if self.current().buttons[button].1.action.command() == Some(vpn::TOGGLE_COMMAND) {
+            let now = Instant::now();
+            if self.vpn.request(now) {
+                run_command(vpn::TOGGLE_COMMAND);
+                return self.vpn_tick(None, now);
+            }
+            return false;
+        }
         let selected = Kind::for_action(&self.current().buttons[button].1.action);
         if let Some(kind) = selected {
             self.slider_press(button, kind);
@@ -1821,12 +2060,73 @@ impl LayerDeck {
             &self.current().buttons[button].1.action
         {
             let (command, layer) = (command.clone(), layer.clone());
+            if command.starts_with("voice-dictate-user ") {
+                if command == "voice-dictate-user start"
+                    && self.voice_snapshot.is_some_and(|s| {
+                        matches!(
+                            s.state,
+                            voice::State::Starting
+                                | voice::State::Recording
+                                | voice::State::Transcribing
+                                | voice::State::Inserting
+                                | voice::State::Copying
+                                | voice::State::Cancelling
+                        ) || s.audio
+                            || s.text
+                    })
+                {
+                    return self
+                        .voice_layer
+                        .is_some_and(|index| self.switch_to(index, emit_keys));
+                }
+                self.voice_requested = true;
+                run_command(&command);
+                if self
+                    .voice_snapshot
+                    .is_some_and(|s| s.state == voice::State::Unavailable)
+                {
+                    return self
+                        .voice_layer
+                        .is_some_and(|index| self.switch_to(index, emit_keys));
+                }
+                return false;
+            }
             run_command(&command);
             return self.switch_named(&layer, emit_keys);
         }
         if let ButtonAction::Command(command) = &self.current().buttons[button].1.action {
             let command = command.clone();
+            if command == "voice-dictate-user start"
+                && self.voice_snapshot.is_some_and(|s| {
+                    matches!(
+                        s.state,
+                        voice::State::Starting
+                            | voice::State::Recording
+                            | voice::State::Transcribing
+                            | voice::State::Inserting
+                            | voice::State::Copying
+                            | voice::State::Cancelling
+                    ) || s.audio
+                        || s.text
+                })
+            {
+                return self
+                    .voice_layer
+                    .is_some_and(|index| self.switch_to(index, emit_keys));
+            }
+            if command.starts_with("voice-dictate-user ") {
+                self.voice_requested = true;
+            }
             run_command(&command);
+            if command.starts_with("voice-dictate-user ")
+                && self
+                    .voice_snapshot
+                    .is_some_and(|s| s.state == voice::State::Unavailable)
+            {
+                return self
+                    .voice_layer
+                    .is_some_and(|index| self.switch_to(index, emit_keys));
+            }
         }
         // Theme buttons apply their theme through the caller - which owns
         // the palette, the day cycle, and persistence - and then retint
@@ -1968,8 +2268,17 @@ impl LayerDeck {
         }
     }
 
-    pub fn replace(&mut self, new: Self, emit_keys: &mut impl FnMut(&[Key], bool)) {
+    pub fn replace(&mut self, mut new: Self, emit_keys: &mut impl FnMut(&[Key], bool)) {
         self.release_all(emit_keys);
+        if self.vpn.pending() {
+            // Reloading configuration cannot reopen the duplicate-toggle gate
+            // or interrupt observations of an already submitted job.
+            new.vpn = std::mem::take(&mut self.vpn);
+            new.vpn_epoch = self.vpn_epoch;
+        } else {
+            new.vpn_epoch = self.vpn_epoch.wrapping_add(1);
+        }
+        new.vpn_tick(None, Instant::now());
         *self = new;
     }
 
@@ -2276,7 +2585,7 @@ mod tests {
             label: id.into(),
             device,
             capacity,
-            state: BatteryState::NotCharging,
+            state: BatteryState::Discharging,
         })
         .collect()
     }
@@ -2392,11 +2701,53 @@ mod tests {
         assert!(sources[1].device);
         assert_eq!(sources[1].capacity, 80); // Capacity-only peripherals work on x86_64 too.
         assert_eq!(sources[1].label, "MX Master 1");
-        assert_eq!(sources[2].state, BatteryState::NotCharging);
+        assert_eq!(sources[1].state, BatteryState::NotCharging); // Missing status is not discharging.
+        assert_eq!(sources[2].state, BatteryState::Discharging);
         fs::remove_dir_all(fixture.0.join("hidpp_mouse")).unwrap();
         fs::write(fixture.0.join("keyboard/present"), "0").unwrap();
         assert_eq!(read_battery_sources(&fixture.0).len(), 1);
         assert!(read_battery_sources(&fixture.0.join("missing")).is_empty());
+    }
+
+    #[test]
+    fn power_supply_status_only_explicit_discharge_can_escalate() {
+        let fixture = PowerSupplyFixture::new();
+        for (name, status) in [
+            ("draining", "Discharging"),
+            ("charging", "Charging"),
+            ("full", "Full"),
+            ("held", "Not charging"),
+            ("unknown", "Unknown"),
+        ] {
+            fixture.add(
+                name,
+                &[
+                    ("type", "Battery"),
+                    ("scope", "Device"),
+                    ("capacity", "5"),
+                    ("status", status),
+                ],
+            );
+        }
+        for (name, capacity) in [("invalid", "NaN"), ("negative", "-5")] {
+            fixture.add(
+                name,
+                &[
+                    ("type", "Battery"),
+                    ("scope", "Device"),
+                    ("capacity", capacity),
+                    ("status", "Discharging"),
+                ],
+            );
+        }
+        let sources = read_battery_sources(&fixture.0);
+        assert_eq!(sources.len(), 5);
+        let state = |id: &str| sources.iter().find(|source| source.id == id).unwrap().state;
+        assert_eq!(state("draining"), BatteryState::Discharging);
+        assert_eq!(state("charging"), BatteryState::Charging);
+        assert_eq!(state("full"), BatteryState::Charging);
+        assert_eq!(state("held"), BatteryState::NotCharging);
+        assert_eq!(state("unknown"), BatteryState::NotCharging);
     }
 
     #[test]
@@ -2451,7 +2802,7 @@ mod tests {
             label: id.into(),
             device,
             capacity,
-            state: BatteryState::NotCharging,
+            state: BatteryState::Discharging,
         };
         let refresh = |button: &mut Button, sources: &[BatterySource]| {
             let ButtonImage::Battery(battery, _, _) = &mut button.image else {
@@ -2477,6 +2828,16 @@ mod tests {
         assert_eq!(accent(&button), ButtonAccent::Orange);
         refresh(&mut button, &[source_at("BAT0", false, 5)]);
         assert_eq!(accent(&button), ButtonAccent::Red);
+        // Keep the same integer boundaries as the desktop pill/dashboard.
+        for (capacity, expected) in [
+            (25, battery_neutral),
+            (24, ButtonAccent::Orange),
+            (10, ButtonAccent::Orange),
+            (9, ButtonAccent::Red),
+        ] {
+            refresh(&mut button, &[source_at("BAT0", false, capacity)]);
+            assert_eq!(accent(&button), expected);
+        }
 
         // The tier follows whichever battery is on show: the system stays
         // healthy while the cycled device battery reads warning on its own.
@@ -2496,6 +2857,12 @@ mod tests {
         charging.state = BatteryState::Charging;
         refresh(&mut button, &[charging]);
         assert_eq!(accent(&button), ButtonAccent::Green);
+
+        // A low held/idle/unknown reading is not a discharge warning.
+        let mut idle = source_at("BAT0", false, 5);
+        idle.state = BatteryState::NotCharging;
+        refresh(&mut button, &[idle]);
+        assert_eq!(accent(&button), battery_neutral);
 
         // The configured escalation colors replace the shipped defaults.
         let custom = BatteryEscalation {
@@ -3159,6 +3526,356 @@ mod tests {
             ]
         );
         assert!(events.is_empty());
+    }
+
+    #[test]
+    fn voice_controls_follow_confirmed_receiver_state_and_offer_recovery() {
+        use voice::{Snapshot, State};
+        let mut deck = voice_deck();
+        deck.layers[0].buttons[1].1.action = ButtonAction::CommandLayer {
+            command: "voice-dictate-user start".into(),
+            layer: "recording".into(),
+        };
+        let mut commands = Vec::new();
+        let mut emit = |_: &[Key], _: bool| {};
+        assert!(deck.voice_enabled());
+        // Press submits the command, but never claims the microphone is live.
+        deck.touch_down(
+            0,
+            1,
+            100.0,
+            30.0,
+            &mut emit,
+            &mut |c| commands.push(c.to_owned()),
+            &mut |_| None,
+        );
+        assert_eq!(deck.active, deck.home);
+        assert_eq!(commands, ["voice-dictate-user start"]);
+        let snapshot = |state, audio, text| {
+            Some(Snapshot {
+                state,
+                audio,
+                text,
+                reason: Default::default(),
+            })
+        };
+        deck.voice_tick(snapshot(State::Starting, false, false), &mut emit);
+        assert!(!deck.waveform_active());
+        let index = deck.voice_layer.unwrap();
+        assert_eq!(deck.active, index);
+        deck.voice_tick(snapshot(State::Recording, true, false), &mut emit);
+        assert!(deck.waveform_active());
+        deck.voice_tick(snapshot(State::Transcribing, true, false), &mut emit);
+        assert!(!deck.waveform_active());
+        assert_eq!(deck.active, index);
+        deck.voice_tick(snapshot(State::Error, true, true), &mut emit);
+        let controls: Vec<_> = deck
+            .current()
+            .buttons
+            .iter()
+            .filter_map(|(_, b)| b.action.command())
+            .collect();
+        assert!(controls.contains(&"voice-dictate-user insert"));
+        assert!(controls.contains(&"voice-dictate-user copy"));
+        assert!(controls.contains(&"voice-dictate-user discard"));
+        // Home remains usable; pressing Mic reopens recovery rather than
+        // starting a second capture or overwriting the saved transcript.
+        deck.switch_to(deck.home, &mut emit);
+        commands.clear();
+        deck.touch_down(
+            1,
+            1,
+            100.0,
+            30.0,
+            &mut emit,
+            &mut |c| commands.push(c.to_owned()),
+            &mut |_| None,
+        );
+        assert_eq!(deck.active, index);
+        assert!(commands.is_empty());
+        deck.voice_tick(snapshot(State::Idle, false, false), &mut emit);
+        assert_eq!(deck.active, deck.home);
+        // Repeated identical polls cause no redraw churn.
+        assert!(!deck.voice_tick(snapshot(State::Idle, false, false), &mut emit));
+    }
+
+    #[test]
+    fn completed_voice_returns_home_and_respects_navigation_and_held_fn() {
+        use voice::{Snapshot, State};
+        let mut deck = named_deck();
+        deck.layers[0].buttons[0].1.action =
+            ButtonAction::Command("voice-dictate-user start".into());
+        let mut emit = |_: &[Key], _: bool| {};
+        let ready = Some(Snapshot {
+            state: State::Ready,
+            audio: false,
+            text: false,
+            reason: Default::default(),
+        });
+        let idle = Some(Snapshot {
+            state: State::Idle,
+            audio: false,
+            text: false,
+            reason: Default::default(),
+        });
+        deck.voice_tick(ready, &mut emit);
+        assert_eq!(deck.active, deck.voice_layer.unwrap());
+        deck.voice_tick(idle, &mut emit);
+        assert_eq!(deck.active, deck.home);
+
+        deck.voice_tick(ready, &mut emit);
+        deck.switch_named("media", &mut emit);
+        deck.voice_tick(idle, &mut emit);
+        assert_eq!(deck.active, deck.names["media"]);
+
+        deck.voice_tick(ready, &mut emit);
+        deck.fn_event(true, false, &mut emit);
+        deck.voice_tick(idle, &mut emit);
+        assert_eq!(deck.active, deck.names["function"]);
+        deck.fn_event(false, false, &mut emit);
+        assert_eq!(deck.active, deck.home);
+    }
+
+    #[test]
+    fn voice_error_labels_explain_the_reason_and_preserve_recovery_actions() {
+        use voice::{Reason, Snapshot, State};
+        let mut deck = voice_deck();
+        deck.layers[0].buttons[1].1.action =
+            ButtonAction::Command("voice-dictate-user start".into());
+        let mut emit = |_: &[Key], _: bool| {};
+        for (reason, audio, text, expected, action) in [
+            (
+                Reason::WindowChanged,
+                true,
+                true,
+                "Window changed · text saved",
+                "voice-dictate-user insert",
+            ),
+            (
+                Reason::UploadFailed,
+                true,
+                false,
+                "Upload failed · audio saved",
+                "voice-dictate-user retry",
+            ),
+            (
+                Reason::TypingFailed,
+                true,
+                true,
+                "Couldn't type · text saved",
+                "voice-dictate-user copy",
+            ),
+            (
+                Reason::Credentials,
+                false,
+                false,
+                "Credentials unavailable",
+                "voice-dictate-user start",
+            ),
+            (
+                Reason::Microphone,
+                false,
+                false,
+                "No microphone",
+                "voice-dictate-user start",
+            ),
+        ] {
+            deck.voice_tick(
+                Some(Snapshot {
+                    state: State::Error,
+                    audio,
+                    text,
+                    reason,
+                }),
+                &mut emit,
+            );
+            assert!(deck.current().buttons.iter().any(
+                |(_, button)| matches!(&button.image, ButtonImage::Text(label) if label == expected)
+            ));
+            assert!(deck
+                .current()
+                .buttons
+                .iter()
+                .any(|(_, button)| button.action.command() == Some(action)));
+        }
+    }
+
+    fn vpn_deck() -> LayerDeck {
+        let mut deck = named_deck();
+        deck.layers[2].buttons[1].1.action = ButtonAction::Command(vpn::TOGGLE_COMMAND.into());
+        deck
+    }
+
+    #[test]
+    fn vpn_reentry_clears_old_mode_and_blocks_touches_before_the_next_tick() {
+        let mut deck = vpn_deck();
+        let mut emit = |_: &[Key], _: bool| {};
+        deck.switch_named("media", &mut emit);
+        let epoch = deck.vpn_epoch();
+        deck.vpn_tick(Some(vpn::State::Full), Instant::now());
+        deck.switch_named("home", &mut emit);
+        // An observation after leaving view cannot authorize the next visit.
+        deck.vpn_tick(Some(vpn::State::Cluster), Instant::now());
+        deck.switch_named("media", &mut emit);
+        assert!(deck.vpn_epoch() > epoch);
+        assert!(matches!(&deck.current().buttons[1].1.image,
+            ButtonImage::Text(text) if text == "Checking…"));
+        let mut commands = Vec::new();
+        deck.touch_down(
+            0,
+            1,
+            100.0,
+            30.0,
+            &mut emit,
+            &mut |c| commands.push(c.to_owned()),
+            &mut |_| None,
+        );
+        assert!(commands.is_empty());
+        deck.vpn_tick(Some(vpn::State::Unknown), Instant::now());
+        assert!(matches!(&deck.current().buttons[1].1.image,
+            ButtonImage::Text(text) if text == "VPN unknown"));
+        deck.vpn_tick(Some(vpn::State::Cluster), Instant::now());
+        deck.touch_down(
+            1,
+            1,
+            100.0,
+            30.0,
+            &mut emit,
+            &mut |c| commands.push(c.to_owned()),
+            &mut |_| None,
+        );
+        assert_eq!(commands, [vpn::TOGGLE_COMMAND]);
+    }
+
+    #[test]
+    fn vpn_fn_reopen_refreshes_but_pending_navigation_keeps_its_epoch_and_gate() {
+        let mut deck = vpn_deck();
+        let mut emit = |_: &[Key], _: bool| {};
+        deck.switch_named("media", &mut emit);
+        deck.vpn_tick(Some(vpn::State::Full), Instant::now());
+        let epoch = deck.vpn_epoch();
+        deck.fn_event(true, false, &mut emit);
+        assert!(!deck.vpn_active());
+        deck.fn_event(false, false, &mut emit);
+        assert!(deck.vpn_epoch() > epoch);
+        assert!(matches!(&deck.current().buttons[1].1.image,
+            ButtonImage::Text(text) if text == "Checking…"));
+        deck.vpn_tick(Some(vpn::State::Full), Instant::now());
+        let mut commands = Vec::new();
+        deck.touch_down(
+            0,
+            1,
+            100.0,
+            30.0,
+            &mut emit,
+            &mut |c| commands.push(c.to_owned()),
+            &mut |_| None,
+        );
+        let epoch = deck.vpn_epoch();
+        deck.fn_event(true, false, &mut emit);
+        assert!(deck.vpn_active());
+        deck.fn_event(false, false, &mut emit);
+        assert_eq!(deck.vpn_epoch(), epoch);
+        assert!(matches!(&deck.current().buttons[1].1.image,
+            ButtonImage::Text(text) if text == "Switching…"));
+        deck.touch_down(
+            1,
+            1,
+            100.0,
+            30.0,
+            &mut emit,
+            &mut |c| commands.push(c.to_owned()),
+            &mut |_| None,
+        );
+        assert_eq!(commands, [vpn::TOGGLE_COMMAND]);
+    }
+
+    #[test]
+    fn vpn_reload_refreshes_idle_state_but_preserves_a_pending_switch() {
+        let mut deck = vpn_deck();
+        let mut emit = |_: &[Key], _: bool| {};
+        deck.switch_named("media", &mut emit);
+        deck.vpn_tick(Some(vpn::State::Full), Instant::now());
+        let epoch = deck.vpn_epoch();
+        let mut replacement = vpn_deck();
+        replacement.switch_named("media", &mut emit);
+        deck.replace(replacement, &mut emit);
+        assert!(deck.vpn_epoch() > epoch);
+        assert!(matches!(&deck.current().buttons[1].1.image,
+            ButtonImage::Text(text) if text == "Checking…"));
+        deck.vpn_tick(Some(vpn::State::Full), Instant::now());
+        let mut commands = Vec::new();
+        deck.touch_down(
+            0,
+            1,
+            100.0,
+            30.0,
+            &mut emit,
+            &mut |c| commands.push(c.to_owned()),
+            &mut |_| None,
+        );
+        let epoch = deck.vpn_epoch();
+        deck.replace(vpn_deck(), &mut emit);
+        assert!(
+            deck.vpn_active(),
+            "reload must keep observing an accepted job"
+        );
+        assert_eq!(deck.vpn_epoch(), epoch);
+        deck.switch_named("media", &mut emit);
+        assert!(matches!(&deck.current().buttons[1].1.image,
+            ButtonImage::Text(text) if text == "Switching…"));
+        deck.touch_down(
+            1,
+            1,
+            100.0,
+            30.0,
+            &mut emit,
+            &mut |c| commands.push(c.to_owned()),
+            &mut |_| None,
+        );
+        assert_eq!(commands, [vpn::TOGGLE_COMMAND]);
+        deck.vpn_tick(Some(vpn::State::Cluster), Instant::now());
+        assert!(!deck.vpn.pending());
+    }
+
+    #[test]
+    fn vpn_button_shows_live_mode_and_only_submits_one_pending_toggle() {
+        let mut deck = named_deck();
+        deck.layers[2].buttons[1].1.action = ButtonAction::Command(vpn::TOGGLE_COMMAND.into());
+        let mut emit = |_: &[Key], _: bool| {};
+        deck.switch_named("media", &mut emit);
+        let now = Instant::now();
+        assert!(deck.vpn_active());
+        deck.vpn_tick(Some(vpn::State::Full), now);
+        assert!(
+            matches!(&deck.current().buttons[1].1.image, ButtonImage::Text(text) if text == "Full VPN")
+        );
+        let mut commands = Vec::new();
+        for slot in 0..2 {
+            deck.touch_down(
+                slot,
+                1,
+                100.0,
+                30.0,
+                &mut emit,
+                &mut |c| commands.push(c.to_owned()),
+                &mut |_| None,
+            );
+        }
+        assert_eq!(commands, [vpn::TOGGLE_COMMAND]);
+        assert!(
+            matches!(&deck.current().buttons[1].1.image, ButtonImage::Text(text) if text == "Switching…")
+        );
+        deck.switch_named("home", &mut emit);
+        assert!(
+            deck.vpn_active(),
+            "pending observation continues after leaving More"
+        );
+        deck.vpn_tick(Some(vpn::State::Cluster), now);
+        assert!(!deck.vpn_active());
+        assert!(
+            matches!(&deck.layers[2].buttons[1].1.image, ButtonImage::Text(text) if text == "Cluster only")
+        );
     }
 
     /// A deck shaped like the multibar voice flow, with the recording

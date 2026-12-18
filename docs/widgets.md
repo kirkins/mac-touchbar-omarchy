@@ -86,13 +86,14 @@ disconnects or cannot be read returns the widget to the system battery.
 - Cycling, the automatic return and removal of the shown device release held
   virtual keys and discard current touches.
 
-**Low-charge colors.** While not charging, the widget paints
+**Low-charge colors.** While explicitly discharging, the widget paints
 `BatteryWarningColor` (default orange) below `BatteryWarningThreshold` (default
 25%) and `BatteryCriticalColor` (default red) below `BatteryCriticalThreshold`
 (default 10%). The critical threshold must be at or below the warning one. A
 battery exactly at a threshold shows the milder color. Above the warning
 threshold the widget uses its normal accent, and a charging battery is green at
 every level. The color follows whichever battery is currently shown.
+Held, idle, unknown and absent readings do not produce a low-charge warning.
 
 ## Now playing
 

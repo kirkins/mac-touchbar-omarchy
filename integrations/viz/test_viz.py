@@ -2,6 +2,7 @@
 
 import importlib.machinery
 import importlib.util
+import io
 import itertools
 import json
 import os
@@ -11,6 +12,7 @@ import tempfile
 import threading
 import time
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 
@@ -44,9 +46,10 @@ elif name == "stdbuf":
 elif name == "pw-cat":
     # The capture writes two chunks of a fixed pattern and then idles
     # while the test talks to the feed.
+    headphones = "headphones" in args[args.index("--target") + 1]
     os.write(1, b"\\x00\\x10" * 1600)
     time.sleep(0.05)
-    os.write(1, b"\\x00\\x40" * 1600)
+    os.write(1, (b"\\x00\\x20" if headphones else b"\\x00\\x40") * 1600)
     time.sleep(600)
 '''
 
@@ -63,7 +66,7 @@ class MonitorFeedTests(unittest.TestCase):
             path.chmod(0o755)
         self.environment = patch.dict(os.environ, {
             "PATH": str(binary), "FIXTURE_ROOT": str(self.root),
-            "FAKE_SINK": "audio_effect.test-sink",
+            "FAKE_SINK": "audio_effect.test-sink", "DFR_VIZ_SINK": "",
         })
         self.environment.start()
         self.feed = viz.MonitorFeed()
@@ -76,6 +79,16 @@ class MonitorFeedTests(unittest.TestCase):
     def calls(self, name):
         log = self.root / (name + ".log")
         return [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
+
+    def until(self, predicate):
+        deadline = time.monotonic() + 3
+        while not predicate() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertTrue(predicate())
+
+    def route_check(self):
+        self.feed.next_sink_check = 0
+        self.feed.maintain()
 
     def test_start_captures_the_sink_monitor_and_resolves_levels(self):
         # Without a capture, a level read is idle.
@@ -137,6 +150,168 @@ class MonitorFeedTests(unittest.TestCase):
             self.assertIsNotNone(self.feed.process)
             self.feed.level_now()
         self.assertIsNotNone(self.feed.process)
+
+    def test_default_output_changes_reconnect_without_reopening_the_view(self):
+        self.feed.start()
+        first = self.feed.process
+        self.until(lambda: self.feed.level_now() == 48)
+        os.environ["FAKE_SINK"] = "audio_effect.headphones"
+        self.route_check()
+        self.assertIsNot(self.feed.process, first)
+        self.assertIsNotNone(first.poll())
+        self.assertEqual(self.feed.sink, "audio_effect.headphones")
+        self.until(lambda: self.feed.level_now() == 24)
+        self.assertEqual(len(self.calls("pw-cat")), 2)
+        args = self.calls("pw-cat")[-1]
+        self.assertEqual(args[args.index("--target") + 1], "audio_effect.headphones.monitor")
+
+    def test_unchanged_routes_do_not_restart_and_checks_are_rate_limited(self):
+        clock = [100.0]
+        self.feed.clock = lambda: clock[0]
+        with patch.object(viz, "resolve_sink", wraps=viz.resolve_sink) as resolve:
+            self.feed.start()
+            first = self.feed.process
+            for _ in range(40):
+                self.feed.maintain()
+            self.assertEqual(resolve.call_count, 1)
+            clock[0] += 1
+            self.feed.note_request()
+            for _ in range(40):
+                self.feed.maintain()
+            self.assertEqual(resolve.call_count, 2)
+        self.assertIs(self.feed.process, first)
+        self.assertEqual(len(self.calls("pw-cat")), 1)
+
+    def test_explicit_sink_pin_ignores_default_output_changes(self):
+        os.environ["DFR_VIZ_SINK"] = "audio_effect.pinned"
+        self.feed.start()
+        first = self.feed.process
+        os.environ["FAKE_SINK"] = "audio_effect.headphones"
+        self.route_check()
+        self.assertIs(self.feed.process, first)
+        self.assertEqual(self.feed.sink, "audio_effect.pinned")
+        self.assertEqual(self.calls("omarchy-audio-output-sink"), [])
+        self.assertEqual(self.calls("pactl"), [])
+
+    def test_missing_route_clears_old_samples_then_recovers_while_consumed(self):
+        self.feed.start()
+        first = self.feed.process
+        with patch.object(viz, "resolve_sink", side_effect=viz.MonitorError("Synthetic missing route")):
+            self.route_check()
+        self.assertTrue(self.feed.enabled)
+        self.assertIsNone(self.feed.process)
+        self.assertIsNotNone(first.poll())
+        self.assertIsNone(self.feed.level_now())
+        os.environ["FAKE_SINK"] = "audio_effect.headphones"
+        self.route_check()
+        self.until(lambda: self.feed.level_now() == 24)
+        self.assertEqual(len(self.calls("pw-cat")), 2)
+
+    def test_dead_monitor_is_reaped_and_restarted_on_the_same_output(self):
+        self.feed.start()
+        first = self.feed.process
+        first.kill()
+        first.wait(timeout=2)
+        self.route_check()
+        self.assertIsNot(self.feed.process, first)
+        self.until(lambda: len(self.calls("pw-cat")) == 2)
+
+    def test_off_during_route_lookup_prevents_a_replacement_capture(self):
+        self.feed.start()
+        first = self.feed.process
+        entered, release = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+        def resolve():
+            entered.set()
+            self.assertTrue(release.wait(timeout=3))
+            return "audio_effect.headphones"
+        with patch.object(viz, "resolve_sink", side_effect=resolve):
+            worker = threading.Thread(target=self.route_check, daemon=True)
+            worker.start()
+            self.assertTrue(entered.wait(timeout=2))
+            stopping = threading.Thread(target=self.feed.stop, daemon=True)
+            stopping.start()
+            self.until(lambda: not self.feed.enabled)
+            release.set()
+            worker.join(timeout=2)
+            stopping.join(timeout=2)
+        self.assertFalse(worker.is_alive())
+        self.assertFalse(stopping.is_alive())
+        self.assertIsNone(self.feed.process)
+        self.assertIsNotNone(first.poll())
+        self.assertEqual(len(self.calls("pw-cat")), 1)
+
+    def test_off_during_initial_lookup_never_spawns_capture(self):
+        entered, release = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+        def resolve():
+            entered.set()
+            self.assertTrue(release.wait(timeout=3))
+            return "audio_effect.test-sink"
+        with patch.object(viz, "resolve_sink", side_effect=resolve):
+            worker = threading.Thread(target=self.feed.start, daemon=True)
+            worker.start()
+            self.assertTrue(entered.wait(timeout=2))
+            stopping = threading.Thread(target=self.feed.stop, daemon=True)
+            stopping.start()
+            self.until(lambda: not self.feed.enabled)
+            release.set()
+            worker.join(timeout=2)
+            stopping.join(timeout=2)
+        self.assertFalse(worker.is_alive())
+        self.assertFalse(stopping.is_alive())
+        self.assertIsNone(self.feed.process)
+        self.assertEqual(self.calls("pw-cat"), [])
+
+    def test_consumer_loss_during_lookup_cannot_restart_capture(self):
+        clock = [100.0]
+        self.feed.clock = lambda: clock[0]
+        self.feed.start()
+        first = self.feed.process
+        def resolve():
+            clock[0] = 107.0  # Consumer vanished while resolving the new route.
+            return "audio_effect.headphones"
+        with patch.object(viz, "resolve_sink", side_effect=resolve):
+            self.route_check()
+        self.assertFalse(self.feed.enabled)
+        self.assertIsNone(self.feed.process)
+        self.assertIsNotNone(first.poll())
+        self.assertEqual(len(self.calls("pw-cat")), 1)
+        self.feed.level_now()  # A stray read does not enable an idle feed.
+        with patch.object(viz, "resolve_sink", side_effect=AssertionError("disabled lookup")):
+            self.route_check()
+
+    def test_concurrent_on_requests_share_one_capture(self):
+        workers = [threading.Thread(target=self.feed.start, daemon=True) for _ in range(4)]
+        for worker in workers:
+            worker.start()
+        for worker in workers:
+            worker.join(timeout=3)
+            self.assertFalse(worker.is_alive())
+        self.until(lambda: len(self.calls("pw-cat")) == 1)
+        self.assertTrue(self.feed.running())
+
+    def test_old_reader_cannot_publish_samples_into_the_new_monitor(self):
+        old = SimpleNamespace(stdout=io.BytesIO(b"\xff\x7f" * 2048))
+        self.feed.enabled = True
+        self.feed.process = SimpleNamespace(poll=lambda: 0, stdout=None, stderr=None)
+        self.feed.level = 12
+        self.feed.grown = 123.0
+        self.feed.drain(old)
+        self.assertEqual(self.feed.level, 12)
+        self.assertEqual(self.feed.grown, 123.0)
+
+    def test_disabled_feed_never_resolves_or_captures(self):
+        with patch.object(viz, "resolve_sink", side_effect=AssertionError("disabled lookup")):
+            self.feed.maintain()
+            self.feed.level_now()
+            self.feed.maintain()
+        self.assertIsNone(self.feed.process)
+
+    def test_resolver_commands_have_a_short_bounded_timeout(self):
+        with patch.object(viz.subprocess, "check_output", return_value="sink") as command:
+            self.assertEqual(viz.resolve_sink(), "sink")
+        self.assertLessEqual(command.call_args.kwargs["timeout"], 0.25)
 
 
 class ReceiverTests(unittest.TestCase):

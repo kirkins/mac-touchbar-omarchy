@@ -22,9 +22,8 @@
 //! from the journal, like the visualizer's.
 //!
 //! The desktop helper is `integrations/now-playing/dfr-now-playing`: it
-//! asks the session bus for the MPRIS player that is playing (falling
-//! back to the first player with usable metadata, so its paused/stopped
-//! state is what the daemon sees) and answers one-shot requests with
+//! shares Omarchy's selected media player, with a standalone MPRIS
+//! fallback when the shell is unavailable, and answers UTF-8 requests with
 //!
 //! - `ok <state>\u{1F}<title>\u{1F}<artist>` - state `playing`, `paused`,
 //!   or `stopped`; either text may be empty,
@@ -58,15 +57,16 @@ use std::{
 /// live on track changes without waking anything per frame.
 pub const POLL_INTERVAL: Duration = Duration::from_secs(1);
 /// A reply must arrive within this window or the poll counts as empty:
-/// the session bus answers property reads in well under a millisecond.
+/// the receiver's shared-shell query has a shorter, 300 ms timeout.
 const REQUEST_TIMEOUT: Duration = Duration::from_millis(500);
-/// Upper bound for one reply read: the helper caps each field, so this
-/// only bounds a misbehaving peer, never clips a real track.
-const MAX_REPLY: u64 = 512;
 /// The helper's per-field cap, enforced again parser-side: long enough
 /// for any real title, short enough that the row's fit logic never sees
 /// absurd text.
 const MAX_FIELD_CHARS: usize = 120;
+/// Two bounded fields at up to four UTF-8 bytes per character, plus the
+/// longest head and both separators. A byte cap of 512 clipped valid
+/// multilingual titles and artists despite their character caps.
+const MAX_REPLY: u64 = (2 * MAX_FIELD_CHARS * 4 + "ok playing".len() + 2) as u64;
 /// The field separator of the wire protocol: ASCII unit separator, which
 /// sanitized metadata can never contain.
 const SEPARATOR: char = '\u{1F}';
@@ -327,7 +327,15 @@ fn fetch_feed(address: &SocketAddr, uid: u32) -> io::Result<Feed> {
     connection.write_all(b"get")?;
     connection.shutdown(Shutdown::Write)?;
     let mut response = String::new();
-    connection.take(MAX_REPLY).read_to_string(&mut response)?;
+    connection
+        .take(MAX_REPLY + 1)
+        .read_to_string(&mut response)?;
+    if response.len() as u64 > MAX_REPLY {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Oversized now-playing receiver reply",
+        ));
+    }
     Ok(parse_feed(&response))
 }
 
@@ -492,9 +500,9 @@ mod tests {
     }
 
     /// Serve one request per entry, replying the scripted bytes.
-    fn script_server(
+    fn script_server<S: AsRef<str> + Send + 'static>(
         address: SocketAddr,
-        replies: Vec<&'static str>,
+        replies: Vec<S>,
     ) -> (thread::JoinHandle<()>, mpsc::Receiver<()>) {
         let (ready, signal) = mpsc::channel();
         let handle = thread::spawn(move || {
@@ -511,7 +519,7 @@ mod tests {
                     .read_to_string(&mut request)
                     .unwrap();
                 assert_eq!(request, "get");
-                connection.write_all(reply.as_bytes()).unwrap();
+                connection.write_all(reply.as_ref().as_bytes()).unwrap();
             }
         });
         (handle, signal)
@@ -713,5 +721,42 @@ mod tests {
         // The poller's one-line missing-helper log keys off exactly this
         // error kind.
         assert_eq!(error.kind(), io::ErrorKind::ConnectionRefused);
+    }
+
+    #[test]
+    fn fetch_preserves_full_multilingual_metadata_at_the_utf8_byte_limit() {
+        let uid = unsafe { libc::getuid() };
+        let address = test_address("unicode");
+        let title = "🎵".repeat(MAX_FIELD_CHARS);
+        let artist = "🌍".repeat(MAX_FIELD_CHARS);
+        let response = format!("ok playing\u{1F}{title}\u{1F}{artist}");
+        assert_eq!(response.len() as u64, MAX_REPLY);
+        let (handle, ready) = script_server(address.clone(), vec![response]);
+        ready.recv().unwrap();
+        assert_eq!(
+            fetch_feed(&address, uid).unwrap(),
+            Feed::Playing(Track {
+                title,
+                artist: Some(artist)
+            })
+        );
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn oversized_wire_metadata_is_rejected_rather_than_partially_displayed() {
+        let uid = unsafe { libc::getuid() };
+        let address = test_address("oversized");
+        let response = format!(
+            "ok playing\u{1F}Song\u{1F}{}",
+            "x".repeat(MAX_REPLY as usize)
+        );
+        let (handle, ready) = script_server(address.clone(), vec![response]);
+        ready.recv().unwrap();
+        assert_eq!(
+            fetch_feed(&address, uid).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        handle.join().unwrap();
     }
 }

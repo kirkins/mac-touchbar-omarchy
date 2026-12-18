@@ -1,12 +1,14 @@
 #!/usr/bin/python3
 """Narrow desktop-session receiver for the Touch Bar now-playing row."""
 
+import json
 import os
 import pwd
 import re
 import signal
 import socket
 import struct
+import subprocess
 import sys
 import threading
 
@@ -29,10 +31,14 @@ PLAYER_IFACE = MPRIS_PREFIX + ".Player"
 # Display text caps shared with the daemon's parser: long enough for any
 # real title, short enough that the row never sees absurd text.
 MAX_FIELD_CHARS = 120
+# Two bounded Unicode fields, with four UTF-8 bytes per code point, plus
+# the longest protocol head and its separators. Keep Rust's cap in sync.
+MAX_REPLY_BYTES = 2 * MAX_FIELD_CHARS * 4 + len("ok playing") + 2
+SHELL_STATUS_TIMEOUT = 0.3
 # Characters with no place in display text: control characters, the
 # protocol's field separator, and format characters a real library
 # sometimes ships (a soft hyphen arrived inside an artist name).
-STRIPPED = re.compile(r"[\x00-\x1f\x7f\u00ad\u200b-\u200f\u2028\u2029\ufeff]")
+STRIPPED = re.compile(r"[\x00-\x1f\x7f-\x9f\u00ad\u200b-\u200f\u2028\u2029\ud800-\udfff\ufeff]")
 
 
 def sanitize(text, cap=MAX_FIELD_CHARS):
@@ -53,8 +59,42 @@ def metadata_field(meta, key):
     if value is None:
         return ""
     if isinstance(value, (list, tuple)):
-        return ", ".join(sanitize(part) for part in value if str(part)).strip(", ")
+        return sanitize(", ".join(sanitize(part) for part in value if str(part)).strip(", "))
     return sanitize(value)
+
+
+def shell_track():
+    """Use the desktop bar's selected player; None means IPC unavailable.
+
+    A valid empty or paused shell observation is authoritative: falling
+    back then could display a different session than the media keys control.
+    The short timeout stays inside the daemon's 500 ms request window.
+    """
+    try:
+        result = subprocess.run(
+            ["omarchy-shell", "media", "status"], capture_output=True,
+            encoding="utf-8", timeout=SHELL_STATUS_TIMEOUT, check=False,
+            env={**os.environ,
+                 "OMARCHY_PATH": os.environ.get("OMARCHY_PATH", "/usr/share/omarchy"),
+                 "OMARCHY_SHELL_IPC_TIMEOUT": "0.2s"})
+        if result.returncode != 0:
+            return None
+        status = json.loads(result.stdout)
+        if (not isinstance(status, dict)
+                or not isinstance(status.get("hasPlayer"), bool)
+                or not isinstance(status.get("playing"), bool)
+                or not isinstance(status.get("title"), str)
+                or not isinstance(status.get("artist"), str)):
+            return None
+        if not status["hasPlayer"]:
+            return "stopped", "", ""
+        state = status.get("playbackStatus")
+        if state not in ("playing", "paused", "stopped"):
+            # Older Omarchy versions expose only the playing flag.
+            state = "playing" if status["playing"] else "paused"
+        return state, sanitize(status["title"]), sanitize(status["artist"])
+    except (OSError, ValueError, UnicodeError, subprocess.SubprocessError):
+        return None
 
 
 def player_state(bus, name):
@@ -92,12 +132,14 @@ def current_track(bus):
     return status.lower(), title, artist
 
 
-def reply(request, bus):
+def reply(request, bus=None):
     """The one-shot wire answer for one request line."""
     if request not in ACTIONS:
         return "error"
     try:
-        track = current_track(bus)
+        track = shell_track()
+        if track is None:
+            track = current_track(bus if bus is not None else session_bus())
     except (dbus.DBusException, OSError, ValueError, TypeError, AttributeError):
         # Any per-request failure answers error: never a stale or half
         # reply, and the daemon's next poll simply tries again.
@@ -105,7 +147,7 @@ def reply(request, bus):
     if track is None:
         return "idle"
     state, title, artist = track
-    if state not in ("playing", "paused", "stopped"):
+    if state not in ("playing", "paused", "stopped") or not title:
         return "idle"
     return "ok " + state + "\x1f" + title + "\x1f" + artist
 
@@ -124,15 +166,14 @@ def handle(connection, allowed_uids):
                 if not chunk:
                     break
                 request.extend(chunk)
-            # One bus connection per request: python-dbus connections are
-            # not thread-safe to share, and a stateless read needs no
-            # shared state to go stale.
-            answer = reply(request.decode("ascii", "replace").strip(), session_bus())
+            # Query the shared shell selection first; only standalone
+            # fallback opens its own thread-local session bus connection.
+            answer = reply(request.decode("ascii", "replace").strip())
         except (OSError, ValueError, AttributeError, dbus.DBusException) as error:
             print(str(error), file=sys.stderr, flush=True)
             answer = "error"
         try:
-            connection.sendall(answer.encode("ascii"))
+            connection.sendall(answer.encode("utf-8"))
         except OSError:
             pass
 

@@ -44,6 +44,7 @@ use udev::MonitorBuilder;
 mod backlight;
 mod command;
 mod config;
+mod desktop_theme;
 mod display;
 mod level_control;
 mod pixel_shift;
@@ -266,6 +267,10 @@ fn real_main(drm: &mut DrmBackend) {
     let mut backlight = BacklightManager::new();
     let mut cfg_mgr = ConfigManager::new();
     let (mut cfg, mut layers) = cfg_mgr.load_config(width);
+    let mut desktop_theme = desktop_theme::DesktopTheme::new();
+    if desktop_theme.update(&mut cfg, Instant::now()) {
+        layers.apply_palette(&cfg.palette);
+    }
     let mut pixel_shift = PixelShiftManager::new();
     let mut pet = PetManager::new(cfg.pet_enabled, cfg.pet_variant, cfg.pet_energy);
     let mut last_fn_press: Option<Instant> = None;
@@ -293,6 +298,8 @@ fn real_main(drm: &mut DrmBackend) {
     // Now-playing metadata for the media bar's text row, polled only at
     // its slow cadence while a now-playing layer is displayed.
     let mut now_playing = NowPlaying::client();
+    let mut voice = dfr_render::voice::Voice::client();
+    let mut vpn = dfr_render::vpn::Client::new();
 
     let mut surface =
         ImageSurface::create(Format::ARgb32, db_width as i32, db_height as i32).unwrap();
@@ -348,6 +355,12 @@ fn real_main(drm: &mut DrmBackend) {
     epoll
         .add(&now_playing.wake, EpollEvent::new(EpollFlags::EPOLLIN, 9))
         .unwrap();
+    epoll
+        .add(&voice.wake, EpollEvent::new(EpollFlags::EPOLLIN, 10))
+        .unwrap();
+    epoll
+        .add(&vpn.wake, EpollEvent::new(EpollFlags::EPOLLIN, 11))
+        .unwrap();
     uinput.set_evbit(EventKind::Key).unwrap();
     for k in Key::iter() {
         uinput.set_keybit(k).unwrap();
@@ -386,6 +399,9 @@ fn real_main(drm: &mut DrmBackend) {
                 toggle_keys(&mut uinput, keys, active as i32)
             });
             cfg = new_cfg;
+            if desktop_theme.reapply(&mut cfg) {
+                layers.apply_palette(&cfg.palette);
+            }
             pet.apply_config(cfg.pet_enabled, cfg.pet_variant, cfg.pet_energy);
             last_fn_press = None;
             needs_complete_redraw = true;
@@ -394,6 +410,23 @@ fn real_main(drm: &mut DrmBackend) {
         let now = Local::now();
         let ms_left = ((60 - now.second()) * 1000) as i32;
         let mut next_timeout_ms = min(ms_left, TIMEOUT_MS);
+        if desktop_theme.update(&mut cfg, Instant::now()) {
+            layers.apply_palette(&cfg.palette);
+            needs_complete_redraw = true;
+        }
+        next_timeout_ms = min(next_timeout_ms, desktop_theme.timeout_ms(Instant::now()));
+        voice.set_enabled(layers.voice_enabled());
+        if layers.voice_tick(voice.update(), &mut |keys, active| {
+            toggle_keys(&mut uinput, keys, active as i32)
+        }) {
+            layers.apply_palette(&cfg.palette);
+            needs_complete_redraw = true;
+        }
+
+        vpn.set_enabled(layers.vpn_active(), layers.vpn_epoch());
+        if layers.vpn_tick(vpn.update(), Instant::now()) {
+            needs_complete_redraw = true;
+        }
 
         // A new time-of-day band repaints the whole strip once; an
         // unchanged band adds no redraw churn, and the disabled cycle

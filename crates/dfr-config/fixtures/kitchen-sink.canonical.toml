@@ -27,16 +27,16 @@ BatteryCycleEnabled = false
 # Return to the system battery this long after the last cycling tap.
 BatteryCycleTimeoutSecs = 9
 
-# Below this charge percent (and not charging) the widget paints the warning color.
+# Below this charge percent while explicitly discharging, the widget paints the warning color.
 BatteryWarningThreshold = 30
 
-# Below this charge percent the widget paints the critical color.
+# Below this charge percent while explicitly discharging, the widget paints the critical color.
 BatteryCriticalThreshold = 12
 
-# Accent painted below the warning threshold while not charging.
+# Accent painted below the warning threshold while discharging.
 BatteryWarningColor = "amber"
 
-# Accent painted below the critical threshold while not charging.
+# Accent painted below the critical threshold while discharging.
 BatteryCriticalColor = "red"
 
 # Keep the pet layer and its More-bar Pet button (Home fallback); false removes both.

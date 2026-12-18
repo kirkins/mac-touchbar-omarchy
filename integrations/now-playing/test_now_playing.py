@@ -89,6 +89,14 @@ def bus_with(*players):
                    dict(zip(names, players)))
 
 
+class StandaloneCase(unittest.TestCase):
+    def setUp(self):
+        super().setUp()
+        patcher = patch.object(np, "shell_track", return_value=None)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+
 class SanitizeTests(unittest.TestCase):
     def test_metadata_is_reduced_to_single_line_display_text(self):
         # The real-world case: a soft hyphen inside an artist name.
@@ -110,9 +118,14 @@ class SanitizeTests(unittest.TestCase):
         self.assertEqual(np.metadata_field({}, "xesam:title"), "")
         # Non-string scalars (some players ship integers) stringify.
         self.assertEqual(np.metadata_field({"xesam:title": 42}, "xesam:title"), "42")
+        # A list of many artists still shares one field budget.
+        artists = {"xesam:artist": ["ア" * 120] * 10}
+        self.assertEqual(len(np.metadata_field(artists, "xesam:artist")), 120)
+        # Unpaired surrogates from malformed JSON cannot break UTF-8 output.
+        self.assertEqual(np.sanitize("Björk\ud800\x85"), "Björk")
 
 
-class SelectionTests(unittest.TestCase):
+class SelectionTests(StandaloneCase):
     def test_a_playing_player_wins_over_paused_ones(self):
         paused = FakeProps(status="Paused", title="Old")
         playing = FakeProps(status="Playing", title="Now")
@@ -154,7 +167,59 @@ class SelectionTests(unittest.TestCase):
             self.assertEqual(np.reply("get", broken), "error")
 
 
-class ReplyTests(unittest.TestCase):
+class ShellSelectionTests(unittest.TestCase):
+    def result(self, **changes):
+        status = {"hasPlayer": True, "playing": True,
+                  "playbackStatus": "playing", "playerName": "org.mpris.MediaPlayer2.chosen",
+                  "title": "Chosen song", "artist": "Björk"}
+        status.update(changes)
+        return np.subprocess.CompletedProcess(
+            ["omarchy-shell", "media", "status"], 0, np.json.dumps(status), "")
+
+    def test_shell_selection_wins_even_when_another_mpris_player_is_first(self):
+        bus = bus_with(FakeProps(title="Wrong first player"), FakeProps(title="Other"))
+        with patch.object(np.subprocess, "run", return_value=self.result()) as query:
+            self.assertEqual(np.reply("get", bus), "ok playing\x1fChosen song\x1fBjörk")
+        self.assertEqual(query.call_args.args[0], ["omarchy-shell", "media", "status"])
+        self.assertLess(query.call_args.kwargs["timeout"], 0.5)
+
+    def test_shared_empty_and_paused_selection_never_fall_back_to_another_player(self):
+        bus = bus_with(FakeProps(title="Must not leak through"))
+        for changes, answer in (
+                ({"hasPlayer": False}, "idle"),
+                ({"title": ""}, "idle"),
+                ({"playing": False, "playbackStatus": "paused"},
+                 "ok paused\x1fChosen song\x1fBjörk")):
+            with self.subTest(changes=changes), \
+                    patch.object(np.subprocess, "run", return_value=self.result(**changes)), \
+                    patch.object(np, "current_track", side_effect=AssertionError("fallback used")):
+                self.assertEqual(np.reply("get", bus), answer)
+
+    def test_older_shell_status_without_playback_status_is_supported(self):
+        result = self.result(playing=False)
+        payload = np.json.loads(result.stdout)
+        del payload["playbackStatus"]
+        result.stdout = np.json.dumps(payload)
+        with patch.object(np.subprocess, "run", return_value=result):
+            self.assertEqual(np.shell_track(), ("paused", "Chosen song", "Björk"))
+
+    def test_unavailable_or_malformed_shell_falls_back_without_caching(self):
+        bus = bus_with(FakeProps(title="Standalone", artist=("歌手",)))
+        for result in (
+                np.subprocess.CompletedProcess([], 1, "", "not running"),
+                np.subprocess.CompletedProcess([], 0, "not json", ""),
+                np.subprocess.CompletedProcess([], 0, "{}", ""),
+                np.subprocess.CompletedProcess([], 0, "[]", "")):
+            with self.subTest(output=result.stdout), \
+                    patch.object(np.subprocess, "run", return_value=result):
+                self.assertEqual(np.reply("get", bus), "ok playing\x1fStandalone\x1f歌手")
+        for error in (FileNotFoundError(), np.subprocess.TimeoutExpired("shell", 0.3)):
+            with self.subTest(error=type(error).__name__), \
+                    patch.object(np.subprocess, "run", side_effect=error):
+                self.assertEqual(np.reply("get", bus), "ok playing\x1fStandalone\x1f歌手")
+
+
+class ReplyTests(StandaloneCase):
     def test_the_wire_answers_are_exact_and_finite(self):
         self.assertEqual(np.reply("get", bus_with(FakeProps())),
                          "ok playing\x1fSong\x1fArtist")
@@ -177,10 +242,11 @@ class ReplyTests(unittest.TestCase):
             self.assertEqual(np.reply("get", None), "error")
 
 
-class ReceiverTests(unittest.TestCase):
+class ReceiverTests(StandaloneCase):
     counter = itertools.count()
 
     def setUp(self):
+        super().setUp()
         self.bus = bus_with(FakeProps(status="Playing", title="Wire", artist=("Band",)))
         self.address = "\0dfr-now-playing-test-%d-%d" % (
             os.getpid(), next(ReceiverTests.counter))
@@ -210,7 +276,7 @@ class ReceiverTests(unittest.TestCase):
             client.connect(self.address)
             client.sendall(payload.encode("ascii"))
             client.shutdown(socket.SHUT_WR)
-            return client.recv(512).decode("ascii")
+            return client.makefile("rb").read(np.MAX_REPLY_BYTES + 1).decode("utf-8")
 
     def test_get_reports_the_playing_track_over_the_socket(self):
         self.assertEqual(self.request("get"), "ok playing\x1fWire\x1fBand")
@@ -226,6 +292,16 @@ class ReceiverTests(unittest.TestCase):
     def test_malformed_requests_answer_error(self):
         for bad in ("start", "ON", "get extra", ""):
             self.assertEqual(self.request(bad), "error")
+
+    def test_utf8_metadata_survives_real_socket_roundtrips_and_the_full_byte_budget(self):
+        for title, artist in (("Svefn-g-englar — 東京 🎵", "Sigur Rós / 宇多田ヒカル"),
+                              ("🎵" * 120, "🌍" * 120)):
+            with self.subTest(title=title[:20]):
+                self.bus.players["org.mpris.MediaPlayer2.fake0"] = FakeProps(
+                    title=title, artist=(artist,))
+                answer = self.request("get")
+                self.assertEqual(answer, "ok playing\x1f" + title + "\x1f" + artist)
+                self.assertLessEqual(len(answer.encode("utf-8")), np.MAX_REPLY_BYTES)
 
     def test_a_caller_with_the_wrong_uid_is_refused(self):
         # The receiver checks SO_PEERCRED, which the kernel sets to this

@@ -255,10 +255,10 @@ ignore. Defaults are code-level: a stripped base file still loads.
 | **Battery** | | | | |
 | `BatteryCycleEnabled` | bool | `true` | - | Tap a battery widget to cycle from the system battery through device batteries. |
 | `BatteryCycleTimeoutSecs` | u32 | `15` | 1-3600 seconds | Return to the system battery this long after the last cycling tap. |
-| `BatteryWarningThreshold` | u32 | `25` | 0-100, at least the critical threshold | Below this charge percent (and not charging) the widget paints the warning color. |
-| `BatteryCriticalThreshold` | u32 | `10` | 0-100, at most the warning threshold | Below this charge percent the widget paints the critical color. |
-| `BatteryWarningColor` | enum | `orange` | neutral, cyan, amber, blue, violet, orange, red, green | Accent painted below the warning threshold while not charging. |
-| `BatteryCriticalColor` | enum | `red` | neutral, cyan, amber, blue, violet, orange, red, green | Accent painted below the critical threshold while not charging. |
+| `BatteryWarningThreshold` | u32 | `25` | 0-100, at least the critical threshold | Below this charge percent while explicitly discharging, the widget paints the warning color. |
+| `BatteryCriticalThreshold` | u32 | `10` | 0-100, at most the warning threshold | Below this charge percent while explicitly discharging, the widget paints the critical color. |
+| `BatteryWarningColor` | enum | `orange` | neutral, cyan, amber, blue, violet, orange, red, green | Accent painted below the warning threshold while discharging. |
+| `BatteryCriticalColor` | enum | `red` | neutral, cyan, amber, blue, violet, orange, red, green | Accent painted below the critical threshold while discharging. |
 | **Pet** | | | | |
 | `PetEnabled` | bool | `true` | - | Keep the pet layer and its More-bar Pet button (Home fallback); false removes both. |
 | `PetVariant` | enum | `cat` | cat, fox | The pet's sprite: an orange tabby or a red fox. |

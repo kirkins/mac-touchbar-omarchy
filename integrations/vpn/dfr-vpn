@@ -1,0 +1,212 @@
+#!/usr/bin/python3
+"""Read-only live VPN state for the Touch Bar; never changes routing."""
+import json
+import os
+import pwd
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import threading
+import time
+
+STATES = frozenset(('full', 'cluster', 'off', 'switching', 'error', 'checking', 'unknown', 'unavailable'))
+CLUSTER_ROUTES = frozenset(('10.200.0.0/24', '10.42.0.0/16', '10.43.0.0/16'))
+POLL_SECONDS = 1.0
+IDLE_SECONDS = 3.0
+STALE_SECONDS = 6.0
+ROUTE_PROBE_ADDRESS = '203.0.113.1'
+
+
+def daemon_uid():
+    try:
+        return pwd.getpwnam('tiny-dfr').pw_uid
+    except KeyError:
+        return 65534
+
+
+def command(args):
+    return subprocess.run(args, capture_output=True, text=True, timeout=1, check=False)
+
+
+def observe(run=command):
+    """Inspect the toggle job and kernel interface/routes, without reading keys."""
+    try:
+        job = run(['systemctl', 'show', 'wg-full-tunnel-toggle.service',
+                   '--property=LoadState,ActiveState,SubState,Result'])
+        if job.returncode:
+            return 'unavailable'
+        properties = dict(line.split('=', 1) for line in job.stdout.splitlines() if '=' in line)
+        if properties.get('LoadState') != 'loaded':
+            return 'unavailable'
+        if properties.get('ActiveState') in ('activating', 'deactivating'):
+            return 'switching'
+        if (properties.get('ActiveState') == 'failed'
+                or properties.get('Result') not in ('', 'success', None)):
+            return 'error'
+        link = run(['ip', '-j', 'link', 'show', 'dev', 'wg0'])
+        if link.returncode:
+            # A missing interface is an ordinary down state; other errors
+            # must not masquerade as a working connection.
+            if 'does not exist' in link.stderr or 'Cannot find device' in link.stderr:
+                return 'off'
+            return 'unavailable'
+        links = json.loads(link.stdout)
+        if not isinstance(links, list) or any(not isinstance(row, dict) for row in links):
+            return 'unavailable'
+        if not links or 'UP' not in links[0].get('flags', []):
+            return 'off'
+        routes_result = run(['ip', '-j', '-4', 'route', 'show', 'table', 'all', 'dev', 'wg0'])
+        rules_result = run(['ip', '-j', '-4', 'rule', 'show'])
+        if routes_result.returncode or rules_result.returncode:
+            return 'unavailable'
+        routes, rules = json.loads(routes_result.stdout), json.loads(rules_result.stdout)
+        if any(not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows)
+               for rows in (routes, rules)):
+            return 'unavailable'
+        tables = {str(rule.get('table')) for rule in rules
+                  if rule.get('src', 'all') == 'all' and rule.get('dst', 'all') == 'all'
+                  and ('fwmark' not in rule or 'not' in rule)
+                  and not any(key in rule for key in ('iif', 'oif', 'uidrange', 'ipproto', 'sport', 'dport'))}
+        def usable(route):
+            table = str(route.get('table', 'main'))
+            return (table in tables or table == 'main' and '254' in tables) and not (
+                route.get('type') in ('blackhole', 'unreachable', 'prohibit', 'local')
+                or 'linkdown' in route.get('flags', []))
+        active = [route for route in routes if usable(route)]
+        if any(route.get('dst') in ('default', '0.0.0.0/0') for route in active):
+            # A table reference alone does not prove that its default wins:
+            # an earlier main-table rule or suppression can bypass it. Ask
+            # the local kernel which interface it actually selects. `route
+            # get` performs no connection, name lookup, or packet transmission.
+            selected = run(['ip', '-j', '-4', 'route', 'get', ROUTE_PROBE_ADDRESS])
+            if selected.returncode:
+                return 'unavailable'
+            lookup = json.loads(selected.stdout)
+            if (not isinstance(lookup, list) or len(lookup) != 1
+                    or not isinstance(lookup[0], dict)):
+                return 'unavailable'
+            chosen = lookup[0]
+            if (not isinstance(chosen.get('dev'), str) or not chosen['dev']
+                    or not isinstance(chosen.get('flags', []), list)
+                    or any(not isinstance(flag, str) for flag in chosen.get('flags', []))):
+                return 'unavailable'
+            if (chosen['dev'] == 'wg0' and 'linkdown' not in chosen.get('flags', [])
+                    and chosen.get('type') not in ('blackhole', 'unreachable', 'prohibit', 'local')):
+                return 'full'
+            return 'unknown'
+        if CLUSTER_ROUTES.issubset({route.get('dst') for route in active}):
+            return 'cluster'
+        return 'unknown'
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, subprocess.SubprocessError):
+        return 'unavailable'
+
+
+class Status:
+    """Cache bounded observations; expensive probes stop when nobody polls."""
+    def __init__(self, observer=observe, clock=None):
+        self.observer = observer
+        self.clock = clock or time.monotonic
+        self.condition = threading.Condition()
+        self.state = 'checking'
+        self.checked = None
+        self.last_poll = None
+        self.last_probe_started = None
+        self.generation = 0
+        self.stopped = False
+        self.worker = threading.Thread(target=self.watch, daemon=True)
+        self.worker.start()
+
+    def get(self, refresh=False):
+        with self.condition:
+            now = self.clock()
+            if (refresh or self.last_poll is None
+                    or now - self.last_poll >= IDLE_SECONDS):
+                # New demand cannot reuse either a cached mode or a probe
+                # started for a previous visit, even within the idle grace.
+                self.generation += 1
+                self.state = 'checking'
+                self.checked = None
+            self.last_poll = now
+            self.condition.notify_all()
+            if self.checked is not None and self.last_poll - self.checked > STALE_SECONDS:
+                return 'unavailable'
+            return self.state
+
+    def watch(self):
+        while True:
+            with self.condition:
+                while not self.stopped:
+                    now = self.clock()
+                    if self.last_poll is not None and now - self.last_poll < IDLE_SECONDS:
+                        if (self.last_probe_started is None
+                                or now - self.last_probe_started >= POLL_SECONDS):
+                            break
+                        self.condition.wait(POLL_SECONDS - (now - self.last_probe_started))
+                    else:
+                        self.condition.wait()
+                if self.stopped:
+                    return
+                generation = self.generation
+                self.last_probe_started = now
+            state = self.observer()
+            with self.condition:
+                now = self.clock()
+                if (generation == self.generation and self.last_poll is not None
+                        and now - self.last_poll < IDLE_SECONDS):
+                    self.state = state if state in STATES else 'unavailable'
+                    self.checked = now
+                self.condition.notify_all()
+
+    def stop(self):
+        with self.condition:
+            self.stopped = True
+            self.condition.notify_all()
+
+
+def handle(connection, status, allowed_uids):
+    with connection:
+        connection.settimeout(2)
+        answer = 'unavailable'
+        try:
+            _, uid, _ = struct.unpack('3i', connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+            if uid not in allowed_uids:
+                return
+            request = bytearray()
+            while len(request) <= 8:
+                chunk = connection.recv(9 - len(request))
+                if not chunk:
+                    break
+                request.extend(chunk)
+            if request in (b'get', b'refresh'):
+                answer = status.get(refresh=request == b'refresh')
+            connection.sendall(answer.encode('ascii'))
+        except (OSError, ValueError):
+            pass
+
+
+def main():
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    status = Status()
+    allowed = {os.getuid(), daemon_uid()}
+    slots = threading.BoundedSemaphore(4)
+    def worker(connection):
+        try:
+            handle(connection, status, allowed)
+        finally:
+            slots.release()
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as server:
+        server.bind('\0dfr-vpn-' + str(os.getuid()))
+        server.listen(4)
+        print('Read-only VPN state receiver ready', flush=True)
+        while True:
+            connection, _ = server.accept()
+            if slots.acquire(blocking=False):
+                threading.Thread(target=worker, args=(connection,), daemon=True).start()
+            else:
+                connection.close()
+
+
+if __name__ == '__main__':
+    main()

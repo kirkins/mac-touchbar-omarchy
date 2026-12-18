@@ -50,7 +50,7 @@ install-docs:
 	install -m644 assets/*.png assets/README.md "$(DESTDIR)$(DOCDIR)/assets/"
 	install -d "$(DESTDIR)$(DOCDIR)/docs"
 	install -m644 docs/*.md "$(DESTDIR)$(DOCDIR)/docs/"
-	set -e; for name in audio brightness capture now-playing viz voice; do \
+	set -e; for name in audio brightness capture now-playing viz voice vpn; do \
 		install -Dm644 "integrations/$$name/README.md" "$(DESTDIR)$(DOCDIR)/integrations/$$name/README.md"; \
 	done
 

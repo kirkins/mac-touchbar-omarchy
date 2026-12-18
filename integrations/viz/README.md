@@ -23,7 +23,16 @@ to `pactl get-default-sink`), then records that sink's *monitor* source
 with `pw-cat` at 16 kHz mono s16 into a pipe the receiver drains. Each
 drained chunk folds into a 0-100 peak (gain 96, tuned for mastered music:
 typical peaks read 50-100 and a quiet passage 10-30, keeping the wave's
-dynamics visible). `DFR_VIZ_SINK` overrides the sink choice for testing.
+dynamics visible).
+
+While enabled and consumed, the helper rechecks the output at most once
+per second. Switching speakers/headphones reconnects the monitor automatically;
+an unchanged sink keeps its existing capture. Each resolver command has a
+250 ms timeout, and route lookup never blocks the 20 Hz level requests.
+`DFR_VIZ_SINK` explicitly pins the capture instead, so changing the default
+output does not move a pinned visualizer. A dead capture reconnects while
+the view remains consumed; an unresolved output clears old samples and
+retries on the next route check.
 
 ## Protocol
 
@@ -55,17 +64,16 @@ The capture stream exists only while something consumes it:
   (`DFR_VIZ_IDLE_TIMEOUT` seconds, minimum one, for tests).
 - A capture that stalls or dies reports silence (`0`) or `idle` rather
   than a stale level; the pipe is drained and closed on every stop.
+- Off and consumer loss invalidate in-flight route lookups before they
+  can spawn a replacement. Capture replacement and cleanup serialize;
+  late samples from the previous monitor never reach the new feed.
 
-Measured on the target machine while enabled: the `pw-cat` monitor stream
-costs about 0.5% of one CPU core and moves ~32 kB/s through an in-memory
-pipe (no disk writes), and the sinks remain `SUSPENDED` with the monitor
-stream active. The daemon side polls `get` at 20 Hz only while enabled,
+The `pw-cat` monitor stream moves ~32 kB/s through an in-memory pipe (no
+disk writes). The daemon side polls `get` at 20 Hz only while enabled,
 matching the recording waveform's feed. While the visualizer is off -
-the default - nothing runs: no sockets are dialed, no stream exists.
-
-Known limitation: changing the default output sink while the visualizer is
-enabled does not move the capture; toggle it off and on to follow the new
-output.
+the default - no sockets are dialed, no stream exists, and the ready
+receiver performs no output queries. Route checks run at most once per
+second while consumed, independently of the frame/level cadence.
 
 ## Deployment
 
@@ -83,7 +91,9 @@ review.
 ## Tests
 
 Run `python3 -B -m unittest discover -s integrations/viz -p test_viz.py`
-for synthetic capture, protocol, and watchdog checks. The tests fake
+for synthetic capture, output switching/pinning, bounded routing checks,
+recovery, stale-reader isolation, concurrent On/Off, protocol, and watchdog
+checks. The tests fake
 `pw-cat`, `pactl`, and the sink resolver through a fixture PATH; no test
 connects to the production socket, starts a real capture, or changes live
 audio state. Rust-side lifecycle tests live in `src/waveform.rs`.
