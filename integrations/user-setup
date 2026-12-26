@@ -8,8 +8,8 @@
 # USER_HOME (default $HOME) and DESTDIR (default empty) allow staging.
 set -eu
 
-HELPERS="touchbar-capture:capture dfr-volume:audio dfr-brightness:brightness dfr-now-playing:now-playing dfr-viz:viz"
-UNITS="touchbar-capture dfr-volume dfr-brightness dfr-now-playing dfr-viz"
+HELPERS="touchbar-capture:capture dfr-volume:audio dfr-brightness:brightness dfr-now-playing:now-playing dfr-viz:viz dfr-kbd-backlight:kbd-backlight"
+UNITS="touchbar-capture dfr-volume dfr-brightness dfr-now-playing dfr-viz dfr-kbd-backlight"
 
 here=$(cd "$(dirname "$0")" && pwd)
 if [ -d "$here/capture" ]; then source_dir=$here; else source_dir=/usr/share/tiny-dfr-deck/integrations; fi

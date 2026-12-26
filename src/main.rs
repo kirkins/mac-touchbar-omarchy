@@ -290,6 +290,7 @@ fn real_main(drm: &mut DrmBackend) {
     let commands = CommandRunner::new();
     let mut volume_control = LevelControl::volume();
     let mut brightness_control = LevelControl::brightness();
+    let mut kbd_backlight_control = LevelControl::kbd_backlight();
     // Live microphone levels for the recording layer's waveform widget.
     let mut mic_levels = MicLevels::levels();
     // Live output-monitor levels for the media layer's visualizer, which
@@ -461,6 +462,7 @@ fn real_main(drm: &mut DrmBackend) {
             match kind {
                 Kind::Volume => volume_control.send(revision, request),
                 Kind::Brightness => brightness_control.send(revision, request),
+                Kind::KbdBacklight => kbd_backlight_control.send(revision, request),
             }
         }
         for (revision, result) in volume_control.update() {
@@ -472,6 +474,9 @@ fn real_main(drm: &mut DrmBackend) {
         }
         for (revision, result) in brightness_control.update() {
             layers.slider_reply(revision, Kind::Brightness, result);
+        }
+        for (revision, result) in kbd_backlight_control.update() {
+            layers.slider_reply(revision, Kind::KbdBacklight, result);
         }
 
         // The recording layer's waveform widget polls live microphone input

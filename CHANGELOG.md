@@ -11,6 +11,14 @@ unreleased; the sections group it by when it landed.
 
 ### Installation and packaging
 
+- **Optional keyboard-backlight slider.** A new `KbdBacklightSlider` action
+  (own slider `Kind`, green accent and keyboard-light glyph) plus a
+  `dfr-kbd-backlight` desktop-user receiver under `integrations/kbd-backlight/`,
+  wired into the standard helper set. It drives
+  `brightnessctl -c leds -d kbd_backlight`; the LED must be writable by the
+  desktop user (tmpfiles example in its README — logind denies the `leds`
+  subsystem and kernfs has no ACLs).
+
 - **Installs beside the distribution's `tiny-dfr` package.** `make install` puts
   the deck daemon in `libexec` (`/usr/local/libexec/tiny-dfr-multibar`) and adds
   a systemd drop-in (`tiny-dfr.service.d/multibar.conf`) that points the

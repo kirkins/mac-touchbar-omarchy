@@ -538,6 +538,7 @@ pub fn button_title(button: &dfr_config::ButtonConfig) -> String {
         return match &button.action {
             dfr_config::ButtonAction::VolumeSlider => "Volume".into(),
             dfr_config::ButtonAction::BrightnessSlider => "Brightness".into(),
+            dfr_config::ButtonAction::KbdBacklightSlider => "Keyboard backlight".into(),
             _ => match icon.as_str() {
                 "play_pause" => "Play/Pause".into(),
                 "fast_rewind" => "Previous Track".into(),
@@ -1292,6 +1293,7 @@ fn action_editor(
         "Use Theme, Then Open Layer",
         "Volume Slider",
         "Brightness Slider",
+        "Keyboard Backlight Slider",
         "Cycle Themes",
     ];
     let form = ActionForm::of(action);
@@ -1305,7 +1307,8 @@ fn action_editor(
         ActionForm::ApplyThemeLayer { .. } => 6,
         ActionForm::VolumeSlider => 7,
         ActionForm::BrightnessSlider => 8,
-        ActionForm::CycleTheme => 9,
+        ActionForm::KbdBacklightSlider => 9,
+        ActionForm::CycleTheme => 10,
     };
     let row = ui::combo("When Pressed", &forms, selected);
     group.add(&row);
@@ -1335,6 +1338,7 @@ fn action_editor(
                 },
                 7 => ActionForm::VolumeSlider,
                 8 => ActionForm::BrightnessSlider,
+                9 => ActionForm::KbdBacklightSlider,
                 _ => ActionForm::CycleTheme,
             };
             edit_button(&editor, layer, index, |button| {

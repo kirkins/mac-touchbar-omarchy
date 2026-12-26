@@ -107,6 +107,8 @@ pub enum ButtonAction {
     VolumeSlider,
     /// Opens the built-in display slider without stepping its backlight.
     BrightnessSlider,
+    /// Opens the keyboard-backlight slider.
+    KbdBacklightSlider,
     Keys(Vec<Key>),
     SwitchLayer(String),
     /// Runs a shell command on touch-down.
@@ -167,6 +169,7 @@ impl<'de> Deserialize<'de> for ButtonAction {
         enum UnitAction {
             VolumeSlider,
             BrightnessSlider,
+            KbdBacklightSlider,
             CycleTheme,
         }
         #[derive(Deserialize)]
@@ -179,6 +182,7 @@ impl<'de> Deserialize<'de> for ButtonAction {
         Ok(match Action::deserialize(deserializer)? {
             Action::Unit(UnitAction::VolumeSlider) => Self::VolumeSlider,
             Action::Unit(UnitAction::BrightnessSlider) => Self::BrightnessSlider,
+            Action::Unit(UnitAction::KbdBacklightSlider) => Self::KbdBacklightSlider,
             Action::Unit(UnitAction::CycleTheme) => Self::CycleTheme,
             Action::Key(key) => Self::Keys(vec![key]),
             Action::Keys(keys) => Self::Keys(keys),
@@ -246,6 +250,7 @@ impl Serialize for ButtonAction {
         let repr = match self {
             Self::VolumeSlider => ActionRepr::Unit("VolumeSlider"),
             Self::BrightnessSlider => ActionRepr::Unit("BrightnessSlider"),
+            Self::KbdBacklightSlider => ActionRepr::Unit("KbdBacklightSlider"),
             Self::CycleTheme => ActionRepr::Unit("CycleTheme"),
             Self::Keys(keys) => match keys.as_slice() {
                 [key] => ActionRepr::Key(key_name(key)),

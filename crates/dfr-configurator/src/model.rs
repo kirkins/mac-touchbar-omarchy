@@ -75,6 +75,7 @@ pub enum ActionForm {
     ApplyThemeLayer { theme: String, layer: String },
     VolumeSlider,
     BrightnessSlider,
+    KbdBacklightSlider,
     CycleTheme,
 }
 
@@ -97,6 +98,7 @@ impl ActionForm {
             },
             ButtonAction::VolumeSlider => Self::VolumeSlider,
             ButtonAction::BrightnessSlider => Self::BrightnessSlider,
+            ButtonAction::KbdBacklightSlider => Self::KbdBacklightSlider,
             ButtonAction::CycleTheme => Self::CycleTheme,
         }
     }
@@ -121,6 +123,7 @@ impl ActionForm {
             },
             Self::VolumeSlider => ButtonAction::VolumeSlider,
             Self::BrightnessSlider => ButtonAction::BrightnessSlider,
+            Self::KbdBacklightSlider => ButtonAction::KbdBacklightSlider,
             Self::CycleTheme => ButtonAction::CycleTheme,
         }
     }
@@ -136,6 +139,7 @@ impl ActionForm {
             Self::ApplyThemeLayer { .. } => "Apply theme + switch layer",
             Self::VolumeSlider => "Volume slider",
             Self::BrightnessSlider => "Brightness slider",
+            Self::KbdBacklightSlider => "Keyboard backlight slider",
             Self::CycleTheme => "Cycle themes",
         }
     }
