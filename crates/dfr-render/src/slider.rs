@@ -25,6 +25,7 @@ pub enum Kind {
     #[default]
     Volume,
     Brightness,
+    KbdBacklight,
 }
 
 impl Kind {
@@ -32,6 +33,7 @@ impl Kind {
         match action {
             ButtonAction::VolumeSlider => Some(Self::Volume),
             ButtonAction::BrightnessSlider => Some(Self::Brightness),
+            ButtonAction::KbdBacklightSlider => Some(Self::KbdBacklight),
             _ => None,
         }
     }
@@ -40,6 +42,7 @@ impl Kind {
         match self {
             Self::Volume => (0, MAX_VOLUME_PERCENT),
             Self::Brightness => (1, 100),
+            Self::KbdBacklight => (0, 100),
         }
     }
 
@@ -47,6 +50,7 @@ impl Kind {
         match self {
             Self::Volume => ButtonAccent::Cyan,
             Self::Brightness => ButtonAccent::Amber,
+            Self::KbdBacklight => ButtonAccent::Green,
         }
     }
 
@@ -312,6 +316,19 @@ impl Geometry {
                 c.line_to(center + 10.0 * angle.cos(), mid + 10.0 * angle.sin());
             }
             c.stroke().unwrap();
+        } else if render.kind == Kind::KbdBacklight {
+            // A keyboard-light bar with rays above: backlight, not audio.
+            c.set_line_width(3.0);
+            c.move_to(glyph_x, mid + 6.0);
+            c.line_to(glyph_x + 18.0, mid + 6.0);
+            c.stroke().unwrap();
+            c.set_line_width(2.5);
+            for ray in 0..5 {
+                let x = glyph_x + 2.0 + ray as f64 * 3.75;
+                c.move_to(x, mid - 3.0);
+                c.line_to(x, mid - 8.0);
+                c.stroke().unwrap();
+            }
         } else {
             c.rectangle(glyph_x, mid - 3.0, 4.0, 6.0);
             c.fill().unwrap();

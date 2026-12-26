@@ -92,6 +92,7 @@ impl ButtonAccent {
         match action {
             ButtonAction::VolumeSlider => Self::Cyan,
             ButtonAction::BrightnessSlider => Self::Amber,
+            ButtonAction::KbdBacklightSlider => Self::Green,
             ButtonAction::Keys(keys) if keys.len() == 1 => match keys[0] {
                 Key::BrightnessDown | Key::BrightnessUp | Key::IllumDown | Key::IllumUp => {
                     Self::Amber

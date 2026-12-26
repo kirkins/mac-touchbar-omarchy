@@ -98,6 +98,10 @@ impl LevelControl {
         Self::connect_to(Endpoint::Desktop("dfr-brightness"), 1, 100)
     }
 
+    pub fn kbd_backlight() -> Self {
+        Self::connect_to(Endpoint::Desktop("dfr-kbd-backlight"), 2, 100)
+    }
+
     fn connect_to(endpoint: Endpoint, minimum: u8, maximum: u8) -> Self {
         let (requests, incoming) = mpsc::channel();
         let (outgoing, replies) = mpsc::channel();
